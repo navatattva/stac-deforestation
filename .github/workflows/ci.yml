@@ -7,8 +7,9 @@ on:
     branches: [main]
 
 jobs:
-  validate:
-    name: Validate Python, Shell, and Compose
+  # Stage 1: Fast static & syntax checks
+  lint:
+    name: "Stage 1: Lint & Syntax"
     runs-on: ubuntu-latest
 
     steps:
@@ -23,20 +24,66 @@ jobs:
       - name: Check Python syntax
         run: python -m py_compile worker/*.py
 
-      - name: Check deploy script syntax
+      - name: Check shell script syntax
         run: bash -n deploy-vps.sh
 
-      - name: Validate compose.yaml
-        run: docker compose -f compose.yaml --env-file .env.example config --quiet
+      - name: Check web & nginx proxy routes
+        run: |
+          test -f web/index.html
+          test -f web/nginx.conf
+          for route in "/stac/" "/titiler/" "/martin/" "/api/" "/exports/"; do
+            grep -q "location $route" web/nginx.conf
+          done
 
-  build-worker:
-    name: Build Worker Image
+  # Stage 2: Infrastructure & compose validation
+  validate-config:
+    name: "Stage 2: Validate Infra Config"
     runs-on: ubuntu-latest
-    needs: validate
+    needs: [lint]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build deforest-worker image
-        run: docker build -t deforest-worker:ci ./worker
+      - name: Validate compose.yaml
+        run: docker compose -f compose.yaml --env-file .env.example config --quiet
+
+      - name: Check PostGIS init schema
+        run: |
+          test -s db/init/01_schema.sql
+          grep -q "CREATE EXTENSION IF NOT EXISTS postgis" db/init/01_schema.sql
+          grep -q "CREATE TABLE IF NOT EXISTS deforestation_alerts" db/init/01_schema.sql
+
+  # Stage 3: Build container image & smoke test runtime imports (catches missing libs like libexpat1)
+  build-and-smoke-test:
+    name: "Stage 3: Build & Smoke Test"
+    runs-on: ubuntu-latest
+    needs: [validate-config]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build deforest-worker image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./worker
+          file: ./worker/Dockerfile
+          load: true
+          push: false
+          tags: deforest-worker:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test geospatial & API imports
+        run: |
+          docker run --rm -v "${{ github.workspace }}/worker:/app:ro" deforest-worker:ci \
+            python -c "import rasterio, rio_cogeo, pystac_client, shapely, pyproj, boto3, psycopg, fastapi, uvicorn, api; print('All imports OK - rasterio', rasterio.__version__)"
+
+      - name: Smoke test worker CLI help
+        run: |
+          docker run --rm -v "${{ github.workspace }}/worker:/app:ro" deforest-worker:ci \
+            sh -c "python download_sentinel_cog.py --help >/dev/null && python detect_deforestation.py --help >/dev/null && echo 'CLI OK'"
