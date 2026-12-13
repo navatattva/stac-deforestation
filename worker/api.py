@@ -122,6 +122,8 @@ class CompositeJobRequest(BaseModel):
     max_cloud: float = Field(default=30.0, ge=1.0, le=100.0)
     scenes_per_period: int = Field(default=4, ge=1, le=10)
     cloud_buffer_px: int = Field(default=5, ge=0, le=15)
+    cloud_mask_mode: Literal["scl_cloud_prob", "scl_only", "s2cloudless"] = Field(default="scl_cloud_prob")
+    cloud_prob_threshold: int = Field(default=20, ge=5, le=90)
     scale_mode: Literal["uint16", "float32"] = Field(default="uint16")
     publish_stac: bool = Field(default=True)
 
@@ -180,11 +182,45 @@ def _read_asset_band(asset, bbox_4326: Tuple[float, float, float, float], target
             return raw, None
 
 
+def _compute_s2cloudless_mask(item, bbox_4326, target_shape, threshold_pct: int) -> Optional[np.ndarray]:
+    """Jalankan s2cloudless (LightGBM) pada 10 band Sentinel-2 (B10 diisi 0 untuk L2A)."""
+    try:
+        from s2cloudless import S2PixelCloudDetector
+    except ImportError:
+        return None
+
+    # Urutan band wajib s2cloudless: B01, B02, B04, B05, B08, B8A, B09, B10, B11, B12
+    s2c_assets = ["coastal", "blue", "red", "rededge1", "nir", "nir08", "nir09", None, "swir16", "swir22"]
+    h, w = target_shape
+    # Downsample ke maks ~512px untuk hemat RAM & cepat di CPU VPS
+    scale_factor = max(1, int(max(h, w) / 512))
+    dh, dw = max(1, h // scale_factor), max(1, w // scale_factor)
+
+    stack = np.zeros((1, dh, dw, len(s2c_assets)), dtype=np.float32)
+    for i, akey in enumerate(s2c_assets):
+        if akey is None or akey not in item.assets:
+            continue
+        raw, _ = _read_asset_band(item.assets[akey], bbox_4326, target_shape=(dh, dw), resampling=Resampling.bilinear)
+        scale, offset = _get_scale_offset(item.assets[akey])
+        stack[0, :, :, i] = np.clip(raw.astype(np.float32) * scale + offset, 0.0, 1.0)
+
+    detector = S2PixelCloudDetector(threshold=threshold_pct / 100.0, average_over=2, dilation_size=1, all_bands=False)
+    # all_bands=False expects 10 bands (B01,B02,B04,B05,B08,B8A,B09,B10,B11,B12)
+    mask_small = detector.get_cloud_masks(stack)[0].astype(bool)
+
+    # Upsample nearest-neighbor kembali ke ukuran target_shape
+    row_idx = (np.arange(h) * dh // h).clip(0, dh - 1)
+    col_idx = (np.arange(w) * dw // w).clip(0, dw - 1)
+    return mask_small[np.ix_(row_idx, col_idx)]
+
+
 def _build_period_composite(
     items: List,
     bands: List[str],
     bbox_4326: Tuple[float, float, float, float],
     cloud_buffer_px: int,
+    cloud_mask_mode: str = "scl_cloud_prob",
+    cloud_prob_threshold: int = 20,
     ref_grid=None,
     on_scene_cb=None,
 ):
@@ -209,6 +245,18 @@ def _build_period_composite(
         scl_raw, _ = _read_asset_band(item.assets["scl"], bbox_4326, target_shape=target_shape, resampling=Resampling.nearest)
 
         cloud_core = np.isin(scl_raw, CLOUD_SHADOW_SCL)
+
+        if cloud_mask_mode == "scl_cloud_prob" and "cloud" in item.assets:
+            cld_raw, _ = _read_asset_band(item.assets["cloud"], bbox_4326, target_shape=target_shape, resampling=Resampling.bilinear)
+            cloud_core = cloud_core | (cld_raw > cloud_prob_threshold)
+        elif cloud_mask_mode == "s2cloudless":
+            s2c_mask = _compute_s2cloudless_mask(item, bbox_4326, target_shape, cloud_prob_threshold)
+            if s2c_mask is not None:
+                cloud_core = cloud_core | s2c_mask
+            elif "cloud" in item.assets:
+                cld_raw, _ = _read_asset_band(item.assets["cloud"], bbox_4326, target_shape=target_shape, resampling=Resampling.bilinear)
+                cloud_core = cloud_core | (cld_raw > cloud_prob_threshold)
+
         cloud_buf = _binary_dilate(cloud_core, cloud_buffer_px)
         invalid_base = cloud_buf | np.isin(scl_raw, ALWAYS_INVALID_SCL) | (anchor_raw == 0)
 
@@ -400,7 +448,10 @@ def _run_composite_job(job_id: str, req: CompositeJobRequest) -> None:
             _update_job(job_id, progress_pct=pct, step_message=f"T0 [{idx}/{total}] streaming {sid}...")
 
         t0_stack, ref_grid = _build_period_composite(
-            t0_items, bands, bbox, req.cloud_buffer_px, ref_grid=None, on_scene_cb=_cb_t0
+            t0_items, bands, bbox, req.cloud_buffer_px,
+            cloud_mask_mode=req.cloud_mask_mode,
+            cloud_prob_threshold=req.cloud_prob_threshold,
+            ref_grid=None, on_scene_cb=_cb_t0,
         )
 
         _update_job(
@@ -415,7 +466,10 @@ def _run_composite_job(job_id: str, req: CompositeJobRequest) -> None:
             _update_job(job_id, progress_pct=pct, step_message=f"T1 [{idx}/{total}] streaming {sid}...")
 
         t1_stack, _ = _build_period_composite(
-            t1_items, bands, bbox, req.cloud_buffer_px, ref_grid=ref_grid, on_scene_cb=_cb_t1
+            t1_items, bands, bbox, req.cloud_buffer_px,
+            cloud_mask_mode=req.cloud_mask_mode,
+            cloud_prob_threshold=req.cloud_prob_threshold,
+            ref_grid=ref_grid, on_scene_cb=_cb_t1,
         )
 
         _update_job(job_id, status="writing", progress_pct=85, step_message="Menulis COG T0 & T1...")

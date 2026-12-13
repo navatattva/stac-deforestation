@@ -574,6 +574,21 @@
           </div>
         </div>
 
+        <div class="btn-grid-2">
+          <div class="field">
+            <label>Cloud Mask Mode</label>
+            <select id="gen-cloud-mask">
+              <option value="scl_cloud_prob" selected>SCL + STAC Cloud Prob</option>
+              <option value="s2cloudless">s2cloudless (LightGBM)</option>
+              <option value="scl_only">SCL Only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Cloud Prob Threshold (%)</label>
+            <input id="gen-cloud-prob" type="number" value="20" min="5" max="90" />
+          </div>
+        </div>
+
         <div class="field">
           <label>Skala Output</label>
           <select id="gen-scale">
@@ -1204,6 +1219,8 @@
         bands,
         max_cloud: Number(document.getElementById("gen-cloud").value) || 30,
         scenes_per_period: Number(document.getElementById("gen-scenes").value) || 4,
+        cloud_mask_mode: document.getElementById("gen-cloud-mask").value,
+        cloud_prob_threshold: Number(document.getElementById("gen-cloud-prob").value) || 20,
         scale_mode: document.getElementById("gen-scale").value,
         publish_stac: document.getElementById("gen-publish").checked
       };
