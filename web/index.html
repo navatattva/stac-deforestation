@@ -1369,17 +1369,18 @@
 
         const card = document.createElement("div");
         card.className = "job-card";
+        const outputs = j.outputs || null;
         const stats = [
-          j.outputs.t0_valid_pct != null ? `valid T0 ${esc(j.outputs.t0_valid_pct)}%` : "",
-          j.outputs.t1_valid_pct != null ? `T1 ${esc(j.outputs.t1_valid_pct)}%` : "",
+          outputs && outputs.t0_valid_pct != null ? `valid T0 ${esc(outputs.t0_valid_pct)}%` : "",
+          outputs && outputs.t1_valid_pct != null ? `T1 ${esc(outputs.t1_valid_pct)}%` : "",
           j.cloud_mask_mode_used ? `mask ${esc(j.cloud_mask_mode_used)}` : "",
           j.elapsed_seconds != null ? `${esc(j.elapsed_seconds)}s` : "",
           j.peak_rss_mb != null ? `RAM ${esc(j.peak_rss_mb)} MB` : ""
         ].filter(Boolean).join(" • ");
-        const dlHtml = j.outputs ? `
+        const dlHtml = outputs ? `
           <div class="job-dl">
-            <a href="${esc(j.outputs.t0_url)}" target="_blank" download>Download T0 (${esc(j.outputs.t0_size_mb)} MB)</a>
-            <a href="${esc(j.outputs.t1_url)}" target="_blank" download>Download T1 (${esc(j.outputs.t1_size_mb)} MB)</a>
+            <a href="${esc(outputs.t0_url)}" target="_blank" download>Download T0 (${esc(outputs.t0_size_mb)} MB)</a>
+            <a href="${esc(outputs.t1_url)}" target="_blank" download>Download T1 (${esc(outputs.t1_size_mb)} MB)</a>
           </div>
           <div style="font-size:10.5px; color:var(--muted);">${stats}</div>
         ` : "";
@@ -1412,15 +1413,17 @@
     }
 
     async function loadJobs() {
+      let jobs = [];
       try {
         const res = await fetch(`${API_BASE}/jobs`, { headers: apiHeaders() });
         if (res.status === 401) throw new Error("API key diperlukan (isi kolom API Key di tab Generate)");
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        renderJobs(data.jobs || []);
+        jobs = (await res.json()).jobs || [];
       } catch (err) {
         document.getElementById("jobs-list").innerHTML = `<div class="status-msg" style="color:#fca5a5;">API offline: ${esc(err.message)}</div>`;
+        return;
       }
+      renderJobs(jobs);
     }
 
     document.getElementById("btn-refresh-jobs").addEventListener("click", loadJobs);
