@@ -262,6 +262,8 @@
     }
 
     button:hover { border-color: rgba(255, 255, 255, 0.35); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; border-color: rgba(255, 255, 255, 0.14); }
+    .job-warn { font-size: 10.5px; color: #fde68a; margin-top: 4px; line-height: 1.4; }
     button.active {
       background: rgba(34, 197, 94, 0.22);
       border-color: var(--accent);
@@ -440,6 +442,13 @@
       </div>
 
       <div>
+        <div class="section-title">Koleksi STAC (pgSTAC)</div>
+        <div class="field">
+          <select id="stac-collection"><option value="sentinel-2-composites">sentinel-2-composites</option></select>
+        </div>
+      </div>
+
+      <div>
         <div class="section-title">Mode Visualisasi (6-Band COG)</div>
         <div class="btn-grid-4">
           <button class="mode-btn active" data-mode="rgb" title="True-Color (B04, B03, B02)">RGB</button>
@@ -511,9 +520,16 @@
         <button id="btn-fit">Zoom Scene</button>
         <button id="btn-stac-link">STAC JSON</button>
       </div>
-      <button id="btn-download-geojson" style="width:100%; border-color:rgba(239,68,68,0.45); color:#fecaca;">
-        Download Vektor Alerts (.geojson)
+      <button id="btn-download-cog" style="width:100%;" title="Unduh COG lewat href yang tercantum di STAC Item">
+        Download COG (via STAC Item)
       </button>
+      <div class="field" style="margin-top:6px;">
+        <label style="display:flex; justify-content:space-between; align-items:center;">
+          <span>Alert Vektor (.geojson)</span>
+          <button id="btn-download-geojson" type="button" style="padding:2px 8px; font-size:11px; border-color:rgba(239,68,68,0.45); color:#fecaca;">Download</button>
+        </label>
+        <select id="alert-select"><option value="">Memuat daftar alert...</option></select>
+      </div>
       </div>
 
       <div id="pane-gen" class="tab-pane">
@@ -578,9 +594,9 @@
           <div class="field">
             <label>Cloud Mask Mode</label>
             <select id="gen-cloud-mask">
-              <option value="scl_cloud_prob" selected>SCL + STAC Cloud Prob</option>
-              <option value="s2cloudless">s2cloudless (LightGBM)</option>
+              <option value="scl_cloud_prob" selected>SCL + Cloud Probability</option>
               <option value="scl_only">SCL Only</option>
+              <option value="s2cloudless">s2cloudless lokal (eksperimental)</option>
             </select>
           </div>
           <div class="field">
@@ -601,6 +617,12 @@
           <input type="checkbox" id="gen-publish" checked />
           Publish ke MinIO + pgSTAC (tampil di peta)
         </label>
+
+        <div class="field" id="gen-apikey-field" style="display:none;">
+          <label>API Key (dibutuhkan server)</label>
+          <input id="gen-apikey" type="password" placeholder="X-API-Key" autocomplete="off" />
+        </div>
+        <div id="gen-limits" style="font-size:10.5px; color:var(--muted);"></div>
 
         <button id="btn-submit-job" class="btn-primary" type="button">Generate T0 & T1 (Async BG)</button>
 
@@ -646,10 +668,29 @@
   </div>
 
   <script>
-    const COLLECTION_ID = "sentinel-2-ndvi";
     const STAC_BASE = "/stac";
     const TITILER_BASE = "/titiler";
     const MARTIN_BASE = "/martin";
+    const API_BASE = "/api";
+    const PREFERRED_COLLECTIONS = ["sentinel-2-composites", "sentinel-2-ndvi"];
+
+    function storeGet(key) {
+      try { return localStorage.getItem(key); } catch (_) { return null; }
+    }
+    function storeSet(key, value) {
+      try { localStorage.setItem(key, value); } catch (_) { return undefined; }
+    }
+    function esc(value) {
+      return String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+    }
+    function apiHeaders(extra = {}) {
+      const headers = { ...extra };
+      const key = (storeGet("deforest.apikey") || "").trim();
+      if (key) headers["X-API-Key"] = key;
+      return headers;
+    }
+
+    let COLLECTION_ID = storeGet("deforest.collection") || PREFERRED_COLLECTIONS[0];
 
     let selectedItem = null;
     let stacItems = [];      // Diurutkan kronologis (lama -> baru) untuk timeline
@@ -704,37 +745,83 @@
       document.getElementById("kpi-ha").textContent = totalHa.toFixed(1);
     }
 
-    function updateLegendForMode(mode) {
+    function itemKind(item) {
+      const assets = (item && item.assets) || {};
+      if (assets.multiband) return "multiband";
+      if (assets.ndvi_delta) return "delta";
+      if (assets.ndvi) return "ndvi";
+      return "none";
+    }
+
+    function itemStats(item) {
+      const p = (item && item.properties) || {};
+      const stats = (p["deforest:provenance"] || {}).statistics || {};
+      const bands = ((item && item.assets && item.assets.multiband) || {})["raster:bands"] || [];
+      return {
+        ndviMean: stats.ndvi_mean != null ? stats.ndvi_mean : (p["ndvi:mean"] != null ? p["ndvi:mean"] : null),
+        validPct: bands[0]?.statistics?.valid_percent ?? stats.valid_percent ?? p["ndvi:valid_ratio_pct"] ?? null,
+        sizeBytes: stats.cog_size_bytes ?? p["cog:size_bytes"] ?? null
+      };
+    }
+
+    function itemPeriod(p) {
+      const start = String(p.start_datetime || p.datetime || "").slice(0, 10);
+      const end = String(p.end_datetime || p.datetime || "").slice(0, 10);
+      return start && end && start !== end ? `${start} → ${end}` : end;
+    }
+
+    function resolvableAssetHref(item) {
+      const assets = (item && item.assets) || {};
+      const asset = assets.multiband || assets.ndvi_delta || assets.ndvi;
+      if (!asset) return null;
+      const alt = asset.alternate || {};
+      const direct = alt.https || alt.http;
+      if (direct && direct.href) return direct.href;
+      if (/^https?:\/\//i.test(asset.href || "")) return asset.href;
+      return assets.multiband ? `/exports/${encodeURIComponent(item.id)}_multiband.tif` : null;
+    }
+
+    function updateLegend(kind, mode) {
       const title = document.getElementById("legend-title");
       const wrap = document.getElementById("legend-bar-wrap");
       const bar = document.getElementById("legend-bar");
       const labels = document.getElementById("legend-labels");
+      const ramp = (background, text) => {
+        wrap.style.display = "block";
+        bar.style.background = background;
+        labels.innerHTML = text;
+      };
 
-      if (mode === "rgb") {
-        title.textContent = "True-Color RGB (B04, B03, B02)";
-        wrap.style.display = "none";
+      if (kind === "delta") {
+        title.textContent = "ΔNDVI Terbaru − Baseline (T1 − T0)";
+        ramp("linear-gradient(90deg, #a50026, #f46d43, #fee08b, #66bd63, #006837)", "<span>-0.6 (Kehilangan)</span><span>+0.3 (Pertambahan)</span>");
+      } else if (kind === "ndvi" || mode === "ndvi") {
+        title.textContent = "NDVI Vegetasi (B08, B04)";
+        ramp("linear-gradient(90deg, #a50026, #f46d43, #fee08b, #66bd63, #006837)", "<span>0.0 (Terbuka)</span><span>0.8+ (Hutan lebat)</span>");
       } else if (mode === "swir") {
         title.textContent = "SWIR Clearing (B11, B08, B04)";
         wrap.style.display = "none";
       } else if (mode === "ndmi") {
         title.textContent = "NDMI Kelembapan (B08, B11)";
-        wrap.style.display = "block";
-        bar.style.background = "linear-gradient(90deg, #b2182b, #f7f7f7, #2166ac)";
-        labels.innerHTML = "<span>-0.2 (Kering)</span><span>0.5+ (Lembap)</span>";
+        ramp("linear-gradient(90deg, #b2182b, #f7f7f7, #2166ac)", "<span>-0.2 (Kering)</span><span>0.5+ (Lembap)</span>");
       } else {
-        title.textContent = "NDVI Vegetasi (B08, B04)";
-        wrap.style.display = "block";
-        bar.style.background = "linear-gradient(90deg, #a50026, #f46d43, #fee08b, #66bd63, #006837)";
-        labels.innerHTML = "<span>0.0 (Terbuka)</span><span>0.8+ (Hutan lebat)</span>";
+        title.textContent = "True-Color RGB (B04, B03, B02)";
+        wrap.style.display = "none";
       }
     }
 
-    function buildTileUrl(item, mode) {
-      const base = `${window.location.origin}${TITILER_BASE}/collections/${COLLECTION_ID}/items/${encodeURIComponent(item.id)}/tiles/WebMercatorQuad/{z}/{x}/{y}`;
-      const hasMulti = Boolean(item.assets && item.assets.multiband);
+    function setModeButtonsEnabled(enabled) {
+      document.querySelectorAll(".mode-btn").forEach((btn) => { btn.disabled = !enabled; });
+    }
 
-      if (!hasMulti) {
-        // Fallback untuk item lama yang hanya punya asset ndvi
+    function buildTileUrl(item, mode) {
+      const base = `${window.location.origin}${TITILER_BASE}/collections/${encodeURIComponent(COLLECTION_ID)}/items/${encodeURIComponent(item.id)}/tiles/WebMercatorQuad/{z}/{x}/{y}`;
+      const kind = itemKind(item);
+
+      if (kind === "delta") {
+        return `${base}?assets=ndvi_delta&rescale=-0.6%2C0.3&colormap_name=rdylgn&tilesize=512`;
+      }
+      if (kind === "ndvi") {
         return `${base}?assets=ndvi&rescale=0%2C0.8&colormap_name=rdylgn&tilesize=512`;
       }
       if (mode === "rgb") {
@@ -752,13 +839,17 @@
     }
 
     function setNdviTileLayer(item) {
-      const tileUrl = buildTileUrl(item, currentMode);
-      updateLegendForMode(item.assets?.multiband ? currentMode : "ndvi");
-      const opacity = parseInt(document.getElementById("ndvi-opacity").value, 10) / 100;
-      const visible = document.getElementById("toggle-ndvi").checked ? "visible" : "none";
+      const kind = itemKind(item);
+      updateLegend(kind, currentMode);
+      setModeButtonsEnabled(kind === "multiband");
 
       if (map.getLayer("ndvi-raster")) map.removeLayer("ndvi-raster");
       if (map.getSource("ndvi-raster")) map.removeSource("ndvi-raster");
+      if (kind === "none") return;
+
+      const tileUrl = buildTileUrl(item, currentMode);
+      const opacity = parseInt(document.getElementById("ndvi-opacity").value, 10) / 100;
+      const visible = document.getElementById("toggle-ndvi").checked ? "visible" : "none";
 
       map.addSource("ndvi-raster", {
         type: "raster",
@@ -893,12 +984,13 @@
       });
 
       const p = item.properties || {};
-      const dt = (p.datetime || "").slice(0, 10);
+      const period = itemPeriod(p);
       const cloud = p["eo:cloud_cover"] != null ? `${Number(p["eo:cloud_cover"]).toFixed(1)}%` : "-";
-      const ndvi = p["ndvi:mean"] != null ? Number(p["ndvi:mean"]).toFixed(3) : "-";
+      const ndviRaw = itemStats(item).ndviMean;
+      const ndvi = ndviRaw != null ? Number(ndviRaw).toFixed(3) : "-";
 
       document.getElementById("timeline-slider").value = currentIndex;
-      document.getElementById("tl-date").textContent = `${dt} (${currentIndex + 1}/${stacItems.length})`;
+      document.getElementById("tl-date").textContent = `${period} (${currentIndex + 1}/${stacItems.length})`;
       document.getElementById("tl-meta").textContent = `Awan ${cloud} • NDVI ${ndvi}`;
 
       setNdviTileLayer(item);
@@ -913,15 +1005,59 @@
       document.getElementById("btn-play").textContent = "▶";
     }
 
+    function setOption(select, value, text) {
+      select.innerHTML = "";
+      const opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = text;
+      select.appendChild(opt);
+    }
+
+    async function loadCollections() {
+      const select = document.getElementById("stac-collection");
+      try {
+        const res = await fetch(`${STAC_BASE}/collections`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const collections = (data.collections || []).slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        const ids = collections.map((c) => c.id);
+        if (!ids.length) throw new Error("STAC API belum memiliki koleksi");
+        if (!ids.includes(COLLECTION_ID)) {
+          COLLECTION_ID = PREFERRED_COLLECTIONS.find((id) => ids.includes(id)) || ids[0];
+        }
+        select.innerHTML = "";
+        collections.forEach((c) => {
+          const opt = document.createElement("option");
+          opt.value = c.id;
+          opt.textContent = c.title ? `${c.title} (${c.id})` : c.id;
+          select.appendChild(opt);
+        });
+        select.value = COLLECTION_ID;
+      } catch (err) {
+        setOption(select, COLLECTION_ID, `${COLLECTION_ID} (daftar koleksi gagal dimuat: ${err.message})`);
+      }
+    }
+
+    document.getElementById("stac-collection").addEventListener("change", (e) => {
+      COLLECTION_ID = e.target.value;
+      storeSet("deforest.collection", COLLECTION_ID);
+      hasFittedOnce = false;
+      stacItems = [];
+      selectedItem = null;
+      if (map.getLayer("ndvi-raster")) map.removeLayer("ndvi-raster");
+      if (map.getSource("ndvi-raster")) map.removeSource("ndvi-raster");
+      loadStacScenes();
+    });
+
     async function loadStacScenes() {
       const listEl = document.getElementById("scene-list");
       listEl.innerHTML = `<div class="status-msg">Memuat STAC items...</div>`;
       try {
-        const res = await fetch(`${STAC_BASE}/collections/${COLLECTION_ID}/items?limit=100`);
+        const res = await fetch(`${STAC_BASE}/collections/${encodeURIComponent(COLLECTION_ID)}/items?limit=100`);
         if (res.status === 404) {
           document.getElementById("kpi-scenes").textContent = "0";
           document.getElementById("timeline").classList.remove("visible");
-          listEl.innerHTML = `<div class="status-msg">Belum ada data di <b>${COLLECTION_ID}</b>. Buka tab <b>Generate T0/T1</b> untuk mulai!</div>`;
+          listEl.innerHTML = `<div class="status-msg">Belum ada koleksi <b>${esc(COLLECTION_ID)}</b>. Buka tab <b>Generate T0/T1</b> untuk mulai!</div>`;
           return;
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -933,7 +1069,7 @@
         document.getElementById("kpi-scenes").textContent = stacItems.length;
 
         if (!stacItems.length) {
-          listEl.innerHTML = `<div class="status-msg">Belum ada scene di <b>${COLLECTION_ID}</b>. Jalankan <code>.\\run.ps1 worker</code>.</div>`;
+          listEl.innerHTML = `<div class="status-msg">Belum ada item di <b>${esc(COLLECTION_ID)}</b>. Jalankan <code>.\\run.ps1 worker</code> atau buat composite di tab Generate.</div>`;
           document.getElementById("timeline").classList.remove("visible");
           return;
         }
@@ -947,25 +1083,26 @@
         [...stacItems].reverse().forEach((item) => {
           const idx = stacItems.indexOf(item);
           const p = item.properties || {};
-          const dt = (p.datetime || "").slice(0, 10);
+          const period = itemPeriod(p);
           const cloud = p["eo:cloud_cover"] != null ? `${Number(p["eo:cloud_cover"]).toFixed(1)}%` : "-";
-          const ndvi = p["ndvi:mean"] != null ? Number(p["ndvi:mean"]).toFixed(3) : "-";
-          const validPct = p["ndvi:valid_ratio_pct"] != null ? `${p["ndvi:valid_ratio_pct"]}% valid` : "";
-          const sizeKb = p["cog:size_bytes"] != null ? `${(p["cog:size_bytes"] / 1024).toFixed(0)} KB` : "-";
+          const stats = itemStats(item);
+          const ndvi = stats.ndviMean != null ? Number(stats.ndviMean).toFixed(3) : "-";
+          const validPct = stats.validPct != null ? `${stats.validPct}% valid` : "";
+          const sizeKb = stats.sizeBytes != null ? `${(stats.sizeBytes / 1024).toFixed(0)} KB` : "-";
 
           const card = document.createElement("div");
           card.className = "scene-card";
           card.dataset.id = item.id;
           card.innerHTML = `
             <div class="scene-top">
-              <span class="scene-date">${dt}</span>
-              <span class="scene-cloud">Awan ${cloud}</span>
+              <span class="scene-date">${esc(period)}</span>
+              <span class="scene-cloud">Awan ${esc(cloud)}</span>
             </div>
-            <div class="scene-id">${item.id}</div>
+            <div class="scene-id">${esc(item.id)}</div>
             <div class="scene-meta">
-              <span>NDVI ${ndvi}</span>
-              ${validPct ? `<span>${validPct}</span>` : ""}
-              <span>${sizeKb}</span>
+              <span>NDVI ${esc(ndvi)}</span>
+              ${validPct ? `<span>${esc(validPct)}</span>` : ""}
+              <span>${esc(sizeKb)}</span>
             </div>
           `;
           card.addEventListener("click", () => {
@@ -984,7 +1121,9 @@
 
     map.on("load", () => {
       addMartinVectorLayers();
-      loadStacScenes();
+      loadCollections().then(loadStacScenes);
+      loadAlerts();
+      loadConfig();
     });
     map.on("idle", updateAlertKpis);
 
@@ -1061,22 +1200,91 @@
       if (map.getLayer("ndvi-raster")) map.setPaintProperty("ndvi-raster", "raster-opacity", val / 100);
     });
 
-    document.getElementById("btn-refresh").addEventListener("click", loadStacScenes);
+    document.getElementById("btn-refresh").addEventListener("click", () => { loadCollections().then(loadStacScenes); });
     document.getElementById("btn-fit").addEventListener("click", () => { if (selectedItem) fitToItem(selectedItem); });
     document.getElementById("btn-stac-link").addEventListener("click", () => {
+      const collection = encodeURIComponent(COLLECTION_ID);
       const url = selectedItem
-        ? `${STAC_BASE}/collections/${COLLECTION_ID}/items/${encodeURIComponent(selectedItem.id)}`
-        : `${STAC_BASE}/collections/${COLLECTION_ID}/items`;
+        ? `${STAC_BASE}/collections/${collection}/items/${encodeURIComponent(selectedItem.id)}`
+        : `${STAC_BASE}/collections/${collection}/items`;
       window.open(url, "_blank");
     });
-    document.getElementById("btn-download-geojson").addEventListener("click", () => {
-      window.open("/exports/kalimantan-sample_deforestation_alerts.geojson", "_blank");
+    document.getElementById("btn-download-cog").addEventListener("click", () => {
+      const href = selectedItem ? resolvableAssetHref(selectedItem) : null;
+      if (href) window.open(href, "_blank");
     });
+    document.getElementById("alert-select").addEventListener("dblclick", () => {
+      document.getElementById("btn-download-geojson").click();
+    });
+    document.getElementById("btn-download-geojson").addEventListener("click", downloadAlerts);
+
+    async function loadAlerts() {
+      const select = document.getElementById("alert-select");
+      const btn = document.getElementById("btn-download-geojson");
+      try {
+        const res = await fetch(`${API_BASE}/alerts`, { headers: apiHeaders() });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const alerts = data.alerts || [];
+        select.innerHTML = "";
+        alerts.forEach((a) => {
+          const opt = document.createElement("option");
+          opt.value = a.file;
+          opt.textContent = `${a.aoi_name}: ${a.features} poligon, ${a.total_ha} ha (${a.detected_date || "tanpa tanggal"})`;
+          select.appendChild(opt);
+        });
+        if (!alerts.length) setOption(select, "", "Belum ada alert (jalankan .\\run.ps1 detect)");
+        btn.disabled = !alerts.length;
+      } catch (err) {
+        setOption(select, "", `Gagal memuat daftar alert: ${err.message}`);
+        btn.disabled = true;
+      }
+    }
+
+    async function downloadAlerts() {
+      const file = document.getElementById("alert-select").value;
+      if (!file) return;
+      try {
+        const res = await fetch(`${API_BASE}/alerts/${encodeURIComponent(file)}`, { headers: apiHeaders() });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.detail || `HTTP ${res.status}`);
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = file;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      } catch (err) {
+        alert(`Gagal mengunduh alert: ${err.message}`);
+      }
+    }
 
     // === TAB SWITCHING & ASYNC COMPOSITE GENERATOR ===
-    const API_BASE = "/api";
     let uploadedGeojson = null;
     let jobsPollTimer = null;
+
+    async function loadConfig() {
+      try {
+        const res = await fetch(`${API_BASE}/config`, { headers: apiHeaders() });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const cfg = await res.json();
+        if (cfg.api_key_required) document.getElementById("gen-apikey-field").style.display = "flex";
+        document.getElementById("gen-limits").textContent =
+          `Batas AOI ±${(cfg.max_aoi_pixels / 1e6).toFixed(0)} juta piksel 10 m • antrean maks. ${cfg.max_queued_jobs} job • ` +
+          `${cfg.io_workers} thread baca paralel • sumber: ${cfg.upstream_collection}`;
+      } catch (err) {
+        document.getElementById("gen-limits").textContent = "";
+      }
+    }
+
+    document.getElementById("gen-apikey").addEventListener("change", (e) => {
+      storeSet("deforest.apikey", e.target.value.trim());
+    });
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1161,21 +1369,33 @@
 
         const card = document.createElement("div");
         card.className = "job-card";
+        const stats = [
+          j.outputs.t0_valid_pct != null ? `valid T0 ${esc(j.outputs.t0_valid_pct)}%` : "",
+          j.outputs.t1_valid_pct != null ? `T1 ${esc(j.outputs.t1_valid_pct)}%` : "",
+          j.cloud_mask_mode_used ? `mask ${esc(j.cloud_mask_mode_used)}` : "",
+          j.elapsed_seconds != null ? `${esc(j.elapsed_seconds)}s` : "",
+          j.peak_rss_mb != null ? `RAM ${esc(j.peak_rss_mb)} MB` : ""
+        ].filter(Boolean).join(" • ");
         const dlHtml = j.outputs ? `
           <div class="job-dl">
-            <a href="${j.outputs.t0_url}" target="_blank" download>Download T0 (${j.outputs.t0_size_mb} MB)</a>
-            <a href="${j.outputs.t1_url}" target="_blank" download>Download T1 (${j.outputs.t1_size_mb} MB)</a>
+            <a href="${esc(j.outputs.t0_url)}" target="_blank" download>Download T0 (${esc(j.outputs.t0_size_mb)} MB)</a>
+            <a href="${esc(j.outputs.t1_url)}" target="_blank" download>Download T1 (${esc(j.outputs.t1_size_mb)} MB)</a>
           </div>
-          <div style="font-size:10.5px; color:var(--muted);">Valid: T0 ${j.outputs.t0_valid_pct}% • T1 ${j.outputs.t1_valid_pct}%</div>
+          <div style="font-size:10.5px; color:var(--muted);">${stats}</div>
         ` : "";
+        const warnings = Array.isArray(j.warnings) ? j.warnings : [];
+        const warnHtml = warnings.length
+          ? `<div class="job-warn">${warnings.map((w) => `&#9888; ${esc(w)}`).join("<br>")}</div>`
+          : "";
 
         card.innerHTML = `
           <div class="job-top">
-            <span class="job-name">${j.job_name}</span>
-            <span class="job-status st-${j.status}">${j.status}</span>
+            <span class="job-name">${esc(j.job_name)}</span>
+            <span class="job-status st-${esc(j.status)}">${esc(j.status)}</span>
           </div>
-          <div style="font-size:10.5px; color:var(--muted);">${j.step_message || ""}</div>
-          <div class="prog-track"><div class="prog-fill" style="width:${j.progress_pct || 0}%;"></div></div>
+          <div style="font-size:10.5px; color:var(--muted);">${esc(j.step_message || "")}</div>
+          <div class="prog-track"><div class="prog-fill" style="width:${Number(j.progress_pct) || 0}%;"></div></div>
+          ${warnHtml}
           ${dlHtml}
         `;
         container.appendChild(card);
@@ -1186,18 +1406,20 @@
       } else if (!hasRunning && jobsPollTimer) {
         clearInterval(jobsPollTimer);
         jobsPollTimer = null;
-        loadStacScenes();
+        loadCollections().then(loadStacScenes);
+        loadAlerts();
       }
     }
 
     async function loadJobs() {
       try {
-        const res = await fetch(`${API_BASE}/jobs`);
+        const res = await fetch(`${API_BASE}/jobs`, { headers: apiHeaders() });
+        if (res.status === 401) throw new Error("API key diperlukan (isi kolom API Key di tab Generate)");
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         renderJobs(data.jobs || []);
       } catch (err) {
-        document.getElementById("jobs-list").innerHTML = `<div class="status-msg" style="color:#fca5a5;">API offline: ${err.message}</div>`;
+        document.getElementById("jobs-list").innerHTML = `<div class="status-msg" style="color:#fca5a5;">API offline: ${esc(err.message)}</div>`;
       }
     }
 
@@ -1230,11 +1452,14 @@
       try {
         const res = await fetch(`${API_BASE}/jobs/composite`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: apiHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(payload)
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        const data = await res.json().catch(() => ({}));
+        const detail = typeof data.detail === "string"
+          ? data.detail
+          : (Array.isArray(data.detail) ? data.detail.map((d) => d.msg).join("; ") : `HTTP ${res.status}`);
+        if (!res.ok) throw new Error(detail);
         await loadJobs();
       } catch (err) {
         alert(`Gagal submit job: ${err.message}`);

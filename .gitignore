@@ -3,6 +3,7 @@
 
 # Generated raster/vector outputs & async job artifacts
 output/
+jobs/
 *.tif
 *.tiff
 

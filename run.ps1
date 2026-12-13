@@ -48,6 +48,16 @@ $DefaultStart = if ($env:DEFAULT_START_DATE) { $env:DEFAULT_START_DATE } else { 
 $DefaultEnd   = if ($env:DEFAULT_END_DATE) { $env:DEFAULT_END_DATE } else { "2025-06-30" }
 $DefaultCloud = if ($env:DEFAULT_MAX_CLOUD) { $env:DEFAULT_MAX_CLOUD } else { "30" }
 
+$StacCollection      = if ($env:STAC_COLLECTION) { $env:STAC_COLLECTION } else { "sentinel-2-c1-l2a" }
+$LocalStacComposites = if ($env:LOCAL_STAC_COLLECTION_COMPOSITES) { $env:LOCAL_STAC_COLLECTION_COMPOSITES } else { "sentinel-2-composites" }
+$LocalStacAlerts     = if ($env:LOCAL_STAC_COLLECTION_ALERTS) { $env:LOCAL_STAC_COLLECTION_ALERTS } else { "deforestation-delta" }
+$PublicWebUrl        = if ($env:PUBLIC_WEB_URL) { $env:PUBLIC_WEB_URL } else { "http://localhost:$WebPort" }
+$IoWorkers           = if ($env:IO_WORKERS) { $env:IO_WORKERS } else { "4" }
+$MaxAoiPixels        = if ($env:MAX_AOI_PIXELS) { $env:MAX_AOI_PIXELS } else { "30000000" }
+$MaxQueuedJobs       = if ($env:MAX_QUEUED_JOBS) { $env:MAX_QUEUED_JOBS } else { "5" }
+$ApiKey              = if ($env:API_KEY) { $env:API_KEY } else { "" }
+$JobsDir             = Join-Path $Root "jobs"
+
 $Network = "deforest-net"
 $PgVol   = "deforest-pgstac-data"
 $MnVol   = "deforest-minio-data"
@@ -217,6 +227,7 @@ switch ($Action) {
         $WorkerDir = Join-Path $Root "worker"
         $OutDir    = Join-Path $Root "output"
         if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
+        if (-not (Test-Path $JobsDir)) { New-Item -ItemType Directory -Path $JobsDir | Out-Null }
         Remove-ContainerIfExists deforest-api
         podman run -d --name deforest-api --network $Network `
             -e "DATABASE_URL=postgresql://${PgUser}:${PgPass}@deforest-postgis:5432/${PgDb}" `
@@ -227,8 +238,18 @@ switch ($Action) {
             -e "MINIO_SECRET_KEY=$MinioPass" `
             -e "MINIO_BUCKET=$MinioBucket" `
             -e "STAC_API_URL=$StacUrl" `
+            -e "STAC_COLLECTION=$StacCollection" `
+            -e "LOCAL_STAC_COLLECTION_COMPOSITES=$LocalStacComposites" `
+            -e "LOCAL_STAC_COLLECTION_ALERTS=$LocalStacAlerts" `
+            -e "PUBLIC_WEB_URL=$PublicWebUrl" `
+            -e "IO_WORKERS=$IoWorkers" `
+            -e "MAX_AOI_PIXELS=$MaxAoiPixels" `
+            -e "MAX_QUEUED_JOBS=$MaxQueuedJobs" `
+            -e "API_KEY=$ApiKey" `
+            -e "JOBS_DIR=/data/jobs" `
             -p "${ApiPort}:8090" `
             -v "${WorkerDir}:/app" `
+            -v "${JobsDir}:/data/jobs" `
             -v "${OutDir}:/data/output" `
             deforest-worker:local uvicorn api:app --host 0.0.0.0 --port 8090 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Gagal menjalankan Composite API." }
@@ -289,6 +310,12 @@ switch ($Action) {
             -e "MINIO_SECRET_KEY=$MinioPass" `
             -e "MINIO_BUCKET=$MinioBucket" `
             -e "STAC_API_URL=$StacUrl" `
+            -e "STAC_COLLECTION=$StacCollection" `
+            -e "LOCAL_STAC_COLLECTION_COMPOSITES=$LocalStacComposites" `
+            -e "LOCAL_STAC_COLLECTION_ALERTS=$LocalStacAlerts" `
+            -e "PUBLIC_WEB_URL=$PublicWebUrl" `
+            -e "IO_WORKERS=$IoWorkers" `
+            -e "MAX_AOI_PIXELS=$MaxAoiPixels" `
             -e "DEFAULT_BBOX=$DefaultBbox" `
             -e "DEFAULT_START_DATE=$DefaultStart" `
             -e "DEFAULT_END_DATE=$DefaultEnd" `
@@ -298,6 +325,7 @@ switch ($Action) {
             -v "${WorkerDir}:/app" `
             -v "${OutDir}:/data/output" `
             deforest-worker:local @Cmd
+        if ($LASTEXITCODE -ne 0) { throw "Gagal menjalankan worker." }
     }
 
     "detect" {
@@ -326,9 +354,16 @@ switch ($Action) {
             -e "MINIO_SECRET_KEY=$MinioPass" `
             -e "MINIO_BUCKET=$MinioBucket" `
             -e "STAC_API_URL=$StacUrl" `
+            -e "STAC_COLLECTION=$StacCollection" `
+            -e "LOCAL_STAC_COLLECTION_COMPOSITES=$LocalStacComposites" `
+            -e "LOCAL_STAC_COLLECTION_ALERTS=$LocalStacAlerts" `
+            -e "PUBLIC_WEB_URL=$PublicWebUrl" `
+            -e "IO_WORKERS=$IoWorkers" `
+            -e "MAX_AOI_PIXELS=$MaxAoiPixels" `
             -v "${WorkerDir}:/app" `
             -v "${OutDir}:/data/output" `
             deforest-worker:local @Cmd
+        if ($LASTEXITCODE -ne 0) { throw "Gagal menjalankan detect." }
     }
 
     "status" {

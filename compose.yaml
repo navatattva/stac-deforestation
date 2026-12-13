@@ -142,11 +142,21 @@ services:
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
       MINIO_BUCKET: ${MINIO_BUCKET:-deforest-cogs}
       STAC_API_URL: ${STAC_API_URL:-https://earth-search.aws.element84.com/v1}
+      STAC_COLLECTION: ${STAC_COLLECTION:-sentinel-2-c1-l2a}
+      LOCAL_STAC_COLLECTION_COMPOSITES: ${LOCAL_STAC_COLLECTION_COMPOSITES:-sentinel-2-composites}
+      LOCAL_STAC_COLLECTION_ALERTS: ${LOCAL_STAC_COLLECTION_ALERTS:-deforestation-delta}
+      PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-http://localhost:8088}
+      IO_WORKERS: ${IO_WORKERS:-4}
+      MAX_AOI_PIXELS: ${MAX_AOI_PIXELS:-30000000}
+      MAX_QUEUED_JOBS: ${MAX_QUEUED_JOBS:-5}
+      API_KEY: "${API_KEY:-}"
+      JOBS_DIR: /data/jobs
       API_MAX_WORKERS: ${API_MAX_WORKERS:-1}
     ports:
       - "${API_PORT:-8090}:8090"
     volumes:
       - ./worker:/app
+      - ./jobs:/data/jobs
       - ./output:/data/output
 
   web:
@@ -186,6 +196,12 @@ services:
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
       MINIO_BUCKET: ${MINIO_BUCKET:-deforest-cogs}
       STAC_API_URL: ${STAC_API_URL:-https://earth-search.aws.element84.com/v1}
+      STAC_COLLECTION: ${STAC_COLLECTION:-sentinel-2-c1-l2a}
+      LOCAL_STAC_COLLECTION_COMPOSITES: ${LOCAL_STAC_COLLECTION_COMPOSITES:-sentinel-2-composites}
+      LOCAL_STAC_COLLECTION_ALERTS: ${LOCAL_STAC_COLLECTION_ALERTS:-deforestation-delta}
+      PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-http://localhost:8088}
+      IO_WORKERS: ${IO_WORKERS:-4}
+      MAX_AOI_PIXELS: ${MAX_AOI_PIXELS:-30000000}
       API_MAX_WORKERS: ${API_MAX_WORKERS:-1}
       DEFAULT_BBOX: ${DEFAULT_BBOX:-101.40,0.40,101.55,0.55}
       DEFAULT_START_DATE: ${DEFAULT_START_DATE:-2025-01-01}

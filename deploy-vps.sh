@@ -31,6 +31,7 @@ if [ ! -f .env ]; then
   echo "  PENTING: Segera ganti POSTGRES_PASSWORD dan MINIO_ROOT_PASSWORD di .env untuk produksi!"
 fi
 mkdir -p output/jobs
+mkdir -p jobs
 
 echo "=== [4/4] Build & jalankan stack ==="
 podman-compose up -d --build
@@ -49,3 +50,10 @@ echo "  MinIO Console    : http://<IP_VPS>:9001"
 echo "  Martin Catalog   : http://<IP_VPS>:3000/catalog"
 echo ""
 echo "Catatan keamanan: Buka hanya port 80/443 (via Caddy/Nginx HTTPS) atau 8088 di firewall."
+if ! grep -qE '^API_KEY=.+' .env 2>/dev/null; then
+  echo "PERINGATAN: API_KEY di .env masih kosong, sehingga API job terbuka untuk publik."
+  echo "           Isi API_KEY lalu jalankan ulang deploy; WebGIS akan meminta key tersebut."
+fi
+if ! grep -qE '^PUBLIC_WEB_URL=.+' .env 2>/dev/null; then
+  echo "PERINGATAN: Isi PUBLIC_WEB_URL=http://<IP_VPS>:8088 di .env agar tautan unduh pada STAC Item mengarah ke server ini."
+fi

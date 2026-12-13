@@ -1,16 +1,13 @@
 """
 Multi-Index Deforestation Change Detection (Sentinel-2 L2A) — Tanpa GEE/GCS/GeoServer.
 
-Perbaikan akurasi untuk hutan tropis (Kalimantan/Sumatera/Papua):
-  1. Radiometric clamping [0.0001, 1.0] agar Sentinel-2 PB 04.00+ (offset -0.1) tidak
-     menghasilkan reflektansi negatif / NDVI meledak di piksel gelap.
-  2. Cloud & shadow buffer dilation (+50 m / 5 piksel) untuk membuang halo tepi awan.
-  3. Water masking (SCL=6 + MNDWI > 0) agar genangan gambut/sungai tidak terdeteksi
-     sebagai deforestasi.
-  4. Konsensus Multi-Indeks (NDVI + NBR + NDMI) dengan band SWIR1 (B11) & SWIR2 (B12)
-     untuk membedakan pembukaan hutan asli dari kabut tipis atau perubahan musiman.
-  5. Morphological sieve & closing + simplifikasi geometri (5 m) -> poligon vektor rapi
-     ke PostGIS (`deforestation_alerts`) dan file GeoJSON (`output/*.geojson`).
+Satu aturan mask untuk baseline (T0) dan terbaru (T1), semua band rapat ke satu grid 10 m:
+  1. Reflektansi BOA dari scale/offset per asset (PB 04.00+ offset -0.1), clamp [0.0001, 1.0].
+  2. Mask awan/bayangan SCL + cloud probability (bila tersedia) dengan buffer dilasi.
+  3. Composite nanmedian per indeks (NDVI, NBR, NDMI) per periode, diproses per strip.
+  4. Konsensus multi-indeks: hutan di T0 & penurunan di T1 & NDVI T1 rendah.
+  5. Sieve + closing + simplifikasi -> poligon ke PostGIS (`deforestation_alerts`), GeoJSON,
+     dan STAC Item (delta COG + alert) di koleksi delta.
 """
 
 from __future__ import annotations
@@ -18,199 +15,168 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import tempfile
 import time
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 import psycopg
-import rasterio
-from dotenv import load_dotenv
-from numpy.lib.stride_tricks import sliding_window_view
-from pystac_client import Client
 from rasterio.enums import Resampling
 from rasterio.features import shapes, sieve
-from rasterio.warp import transform_bounds, transform_geom
+from rasterio.warp import transform_geom
 from rasterio.windows import from_bounds
-from rio_cogeo.cogeo import cog_translate
-from rio_cogeo.profiles import cog_profiles
 from shapely.geometry import mapping, shape
+from shapely.geometry.base import BaseGeometry
 
-from download_sentinel_cog import _get_scale_offset, parse_bbox, upload_to_minio
+from download_sentinel_cog import (
+    CLOUD_MASK_MODES,
+    KEY_CLOUD,
+    KEY_SCL,
+    SCL_CLOUD_SHADOW,
+    SCL_INVALID,
+    Scene,
+    Grid,
+    assert_aoi_size,
+    binary_dilate,
+    binary_erode,
+    build_raster_item,
+    choose_strip_rows,
+    composite_strips,
+    ensure_collection,
+    extend_collection_extent,
+    find_candidates,
+    float_asset,
+    geojson_asset,
+    grid_bbox_4326,
+    grid_for_bbox,
+    io_workers,
+    local_stac_url,
+    open_catalog,
+    parse_bbox,
+    peak_rss_mb,
+    public_url_for,
+    publish_stac_item,
+    rank_candidates,
+    require_db_url,
+    resolve_cloud_mask,
+    scene_platforms,
+    scene_record,
+    scene_times,
+    slugify,
+    upstream_collection,
+    upstream_stac_url,
+    upload_to_minio,
+    write_band_cog,
+)
 
-load_dotenv()
-
-CLOUD_SHADOW_SCL = (3, 8, 9, 10)   # Cloud shadow, cloud med/high, cirrus
-ALWAYS_INVALID_SCL = (0, 1, 2, 11) # Nodata, saturated, dark cast, snow/ice
-
-
-def binary_dilate(mask: np.ndarray, radius: int) -> np.ndarray:
-    if radius <= 0:
-        return mask
-    k = 2 * radius + 1
-    padded = np.pad(mask.astype(bool), radius, mode="constant", constant_values=False)
-    windows = sliding_window_view(padded, (k, k))
-    return windows.any(axis=(-2, -1))
-
-
-def binary_erode(mask: np.ndarray, radius: int) -> np.ndarray:
-    if radius <= 0:
-        return mask
-    k = 2 * radius + 1
-    padded = np.pad(mask.astype(bool), radius, mode="constant", constant_values=False)
-    windows = sliding_window_view(padded, (k, k))
-    return windows.all(axis=(-2, -1))
-
-
-def search_best_items(
-    catalog: Client,
-    bbox: Tuple[float, float, float, float],
-    start: str,
-    end: str,
-    max_cloud: float,
-    limit: int,
-) -> List:
-    search = catalog.search(
-        collections=["sentinel-2-l2a"],
-        bbox=bbox,
-        datetime=f"{start}/{end}",
-        query={"eo:cloud_cover": {"lt": max_cloud}},
-        max_items=40,
-    )
-    items = list(search.items())
-    items.sort(key=lambda i: i.properties.get("eo:cloud_cover", 100.0))
-    return items[:limit]
-
-
-def _read_asset_band(asset, bbox_4326: Tuple[float, float, float, float], target_shape=None, resampling=Resampling.bilinear):
-    with rasterio.Env(
-        GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
-        GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
-        CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif,.tiff",
-    ):
-        with rasterio.open(asset.href) as src:
-            bounds_crs = transform_bounds("EPSG:4326", src.crs, *bbox_4326, densify_pts=21)
-            win = from_bounds(*bounds_crs, transform=src.transform).round_offsets().round_lengths()
-            if target_shape is None:
-                raw = src.read(1, window=win, boundless=True, fill_value=0)
-                return raw, (src.crs, src.window_transform(win), raw.shape)
-            raw = src.read(1, window=win, out_shape=target_shape, resampling=resampling, boundless=True, fill_value=0)
-            return raw, None
+INDEX_BANDS = ("B03", "B04", "B08", "B11", "B12")
+INDICES = ("ndvi", "nbr", "ndmi")
+DEFAULT_MAX_PIXELS = 16_000_000
+ALERT_FIELDS = ("severity", "area_ha", "ndvi_delta", "nbr_delta", "ndmi_delta", "baseline_ndvi", "latest_ndvi")
 
 
-def _to_reflectance(raw: np.ndarray, asset) -> np.ndarray:
-    scale, offset = _get_scale_offset(asset)
-    # Clamp reflektansi ke [0.0001, 1.0] agar offset PB 04.00+ (-0.1) tidak membuat nilai negatif
-    return np.clip(raw.astype(np.float32) * scale + offset, 0.0001, 1.0)
-
-
-def _norm_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+def norm_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     denom = a + b
     with np.errstate(divide="ignore", invalid="ignore"):
-        idx = np.where(denom > 0.0002, (a - b) / denom, np.nan).astype(np.float32)
-    return np.clip(idx, -1.0, 1.0)
+        out = np.where(denom > 0.0002, (a - b) / denom, np.nan)
+    return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
 
 
-def read_scene_indices(item, bbox_4326: Tuple[float, float, float, float], ref_grid=None, cloud_buffer_px: int = 5):
-    """Stream 6 band (green, red, nir, swir16, swir22, scl) -> NDVI, NBR, NDMI bersih awan & air."""
-    if ref_grid is None:
-        red_raw, ref_grid = _read_asset_band(item.assets["red"], bbox_4326, target_shape=None)
-    else:
-        red_raw, _ = _read_asset_band(item.assets["red"], bbox_4326, target_shape=ref_grid[2], resampling=Resampling.bilinear)
+def index_plan(scene: Scene, cloud_buffer_px: int) -> List[tuple]:
+    reqs = [(band, scene.band_hrefs[band], Resampling.bilinear, 0) for band in INDEX_BANDS]
+    if scene.scl_href:
+        reqs.append((KEY_SCL, scene.scl_href, Resampling.nearest, cloud_buffer_px))
+    if scene.cloud_mask == "scl+prob" and scene.cloud_href:
+        reqs.append((KEY_CLOUD, scene.cloud_href, Resampling.bilinear, cloud_buffer_px))
+    return reqs
 
-    target_shape = ref_grid[2]
-    green_raw, _ = _read_asset_band(item.assets["green"], bbox_4326, target_shape=target_shape, resampling=Resampling.bilinear)
-    nir_raw, _ = _read_asset_band(item.assets["nir"], bbox_4326, target_shape=target_shape, resampling=Resampling.bilinear)
-    swir16_raw, _ = _read_asset_band(item.assets["swir16"], bbox_4326, target_shape=target_shape, resampling=Resampling.bilinear)
-    swir22_raw, _ = _read_asset_band(item.assets["swir22"], bbox_4326, target_shape=target_shape, resampling=Resampling.bilinear)
-    scl_raw, _ = _read_asset_band(item.assets["scl"], bbox_4326, target_shape=target_shape, resampling=Resampling.nearest)
 
-    green = _to_reflectance(green_raw, item.assets["green"])
-    red = _to_reflectance(red_raw, item.assets["red"])
-    nir = _to_reflectance(nir_raw, item.assets["nir"])
-    swir16 = _to_reflectance(swir16_raw, item.assets["swir16"])
-    swir22 = _to_reflectance(swir22_raw, item.assets["swir22"])
+def index_prepare(
+    scene: Scene, strip, arrays: Dict[str, np.ndarray], prob_threshold: int, buffer_px: int, water_mndwi: float
+) -> Dict[str, np.ndarray]:
+    """Indeks NDVI/NBR/NDMI satu strip; NaN pada awan, buffer awan, air, dan nodata band."""
+    refl: Dict[str, np.ndarray] = {}
+    for band in INDEX_BANDS:
+        raw = arrays[band]
+        scale, offset = scene.scale_offset[band]
+        value = raw.astype(np.float32)
+        if scale != 1.0:
+            value *= scale
+        if offset:
+            value += offset
+        np.clip(value, 0.0001, 1.0, out=value)
+        value[raw == 0] = np.nan
+        refl[band] = value
 
-    ndvi = _norm_diff(nir, red)
-    nbr = _norm_diff(nir, swir22)
-    ndmi = _norm_diff(nir, swir16)
-    mndwi = _norm_diff(green, swir16)
+    scl, cloud = arrays.get(KEY_SCL), arrays.get(KEY_CLOUD)
+    invalid = np.zeros((strip.n_rows, strip.width), dtype=bool)
+    if scl is not None or cloud is not None:
+        wide = (scl if scl is not None else cloud).shape
+        bad = np.isin(scl, SCL_INVALID) if scl is not None else np.zeros(wide, dtype=bool)
+        cloudy = np.isin(scl, SCL_CLOUD_SHADOW) if scl is not None else np.zeros(wide, dtype=bool)
+        if cloud is not None:
+            cloudy |= cloud > prob_threshold
+        invalid |= strip.crop(bad) | strip.crop(binary_dilate(cloudy, buffer_px))
+    water = norm_diff(refl["B03"], refl["B11"]) > water_mndwi
+    if scl is not None:
+        water |= strip.crop(scl == 6)
+    invalid |= water
+    if scene.extra_mask_small is not None:
+        rows, cols = scene.small_index((None, None, strip.height, strip.width))
+        invalid |= scene.extra_mask_small[np.ix_(rows[strip.row_off:strip.row_off + strip.n_rows], cols)]
 
-    # Mask awan + dilasi buffer (+50 m) untuk menghilangkan tepi awan & bayangan
-    cloud_core = np.isin(scl_raw, CLOUD_SHADOW_SCL)
-    cloud_buffered = binary_dilate(cloud_core, cloud_buffer_px)
-
-    # Mask air permanen/genangan gambut (SCL=6 atau MNDWI > 0)
-    water_mask = (scl_raw == 6) | (mndwi > 0.0)
-
-    nodata_mask = (
-        np.isin(scl_raw, ALWAYS_INVALID_SCL)
-        | (red_raw == 0)
-        | (nir_raw == 0)
-        | (swir16_raw == 0)
-        | (swir22_raw == 0)
-    )
-    invalid = cloud_buffered | water_mask | nodata_mask
-
-    for arr in (ndvi, nbr, ndmi):
+    out = {
+        "ndvi": norm_diff(refl["B08"], refl["B04"]),
+        "nbr": norm_diff(refl["B08"], refl["B12"]),
+        "ndmi": norm_diff(refl["B08"], refl["B11"]),
+    }
+    for arr in out.values():
         arr[invalid] = np.nan
-
-    return {"ndvi": ndvi, "nbr": nbr, "ndmi": ndmi}, ref_grid
-
-
-def build_multi_index_composite(
-    items: List,
-    bbox_4326: Tuple[float, float, float, float],
-    ref_grid=None,
-    cloud_buffer_px: int = 5,
-):
-    stacks = {"ndvi": [], "nbr": [], "ndmi": []}
-    for item in items:
-        pb = item.properties.get("s2:processing_baseline", "?")
-        print(f"    - {item.id} ({item.datetime.date()}, cloud {item.properties.get('eo:cloud_cover'):.1f}%, PB {pb})")
-        indices, ref_grid = read_scene_indices(item, bbox_4326, ref_grid=ref_grid, cloud_buffer_px=cloud_buffer_px)
-        for k in stacks:
-            stacks[k].append(indices[k])
-
-    composites = {}
-    with np.errstate(all="ignore"):
-        for k in stacks:
-            composites[k] = np.nanmedian(np.stack(stacks[k], axis=0), axis=0).astype(np.float32)
-    return composites, ref_grid
+    return out
 
 
-def write_cog(array: np.ndarray, crs, transform, out_path: Path, description: str) -> int:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        raw_tif = Path(tmpdir) / "raw.tif"
-        profile = {
-            "driver": "GTiff",
-            "dtype": "float32",
-            "count": 1,
-            "width": array.shape[1],
-            "height": array.shape[0],
-            "crs": crs,
-            "transform": transform,
-            "nodata": np.nan,
-            "compress": "deflate",
-        }
-        with rasterio.open(raw_tif, "w", **profile) as dst:
-            dst.write(array, 1)
-            dst.set_band_description(1, description)
+def composite_indices(
+    scenes: List[Scene],
+    grid: Grid,
+    pool: Optional[ThreadPoolExecutor],
+    prob_threshold: int,
+    buffer_px: int,
+    water_mndwi: float,
+    on_strip=None,
+) -> Dict[str, np.ndarray]:
+    _, _, height, width = grid
+    out = {key: np.full((height, width), np.nan, dtype=np.float32) for key in INDICES}
+    strips = composite_strips(
+        scenes, grid,
+        lambda scene: index_plan(scene, buffer_px),
+        lambda scene, strip, arrays: index_prepare(scene, strip, arrays, prob_threshold, buffer_px, water_mndwi),
+        pool=pool,
+        strip_rows=choose_strip_rows(height, width, len(scenes) * (len(INDEX_BANDS) + 2)),
+        on_strip=on_strip,
+    )
+    for strip, combined in strips:
+        rows = slice(strip.row_off, strip.row_off + strip.n_rows)
+        for key in INDICES:
+            out[key][rows] = combined[key]
+    return out
 
-        cog_profile = cog_profiles.get("deflate")
-        cog_profile.update({"blockxsize": 256, "blockysize": 256})
-        cog_translate(
-            str(raw_tif),
-            str(out_path),
-            cog_profile,
-            in_memory=False,
-            quiet=True,
-            overview_level=4,
-            overview_resampling="average",
-        )
-    return out_path.stat().st_size
+
+def largest_polygon(geom: BaseGeometry) -> Optional[BaseGeometry]:
+    """Kolom `geom` bertipe Polygon: ambil bagian poligon terluas bila hasilnya multi-part."""
+    if geom.geom_type == "Polygon" and not geom.is_empty:
+        return geom
+    if geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+        parts = [g for g in geom.geoms if g.geom_type == "Polygon" and not g.is_empty]
+        if parts:
+            return max(parts, key=lambda g: g.area)
+    return None
+
+
+def _finite(value: float) -> Optional[float]:
+    return round(float(value), 4) if value is not None and np.isfinite(value) else None
 
 
 def polygonize_alerts(
@@ -225,61 +191,59 @@ def polygonize_alerts(
     min_area_ha: float,
     simplify_m: float = 5.0,
 ) -> List[dict]:
-    # 1. Sieve buang noise < 25 piksel (0.25 ha) + closing 1 piksel agar celah kecil menyatu
     cleaned = sieve(mask.astype(np.uint8), size=25, connectivity=8).astype(bool)
     cleaned = binary_erode(binary_dilate(cleaned, 1), 1)
     cleaned = sieve(cleaned.astype(np.uint8), size=25, connectivity=8).astype(bool)
 
     alerts = []
-    for geom_utm, val in shapes(cleaned.astype(np.uint8), mask=cleaned, transform=transform):
-        if val != 1:
-            continue
-        poly_utm = shape(geom_utm)
-        area_ha = poly_utm.area / 10000.0
-        if area_ha < min_area_ha:
-            continue
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for geom_utm, val in shapes(cleaned.astype(np.uint8), mask=cleaned, transform=transform):
+            if val != 1:
+                continue
+            poly_utm = largest_polygon(shape(geom_utm))
+            if poly_utm is None:
+                continue
+            area_ha = poly_utm.area / 10000.0
+            if area_ha < min_area_ha:
+                continue
 
-        # Simplifikasi 5 meter di UTM agar poligon vektor halus & ringan
-        poly_simple = poly_utm.simplify(simplify_m, preserve_topology=True)
-        if poly_simple.is_empty or not poly_simple.is_valid:
-            poly_simple = poly_utm.buffer(0)
+            poly_simple = poly_utm.simplify(simplify_m, preserve_topology=True)
+            if poly_simple.is_empty or not poly_simple.is_valid:
+                poly_simple = largest_polygon(poly_utm.buffer(0))
+            if poly_simple is None or poly_simple.is_empty:
+                continue
 
-        minx, miny, maxx, maxy = poly_utm.bounds
-        win = from_bounds(minx, miny, maxx, maxy, transform=transform).round_offsets().round_lengths()
-        r0 = max(0, int(win.row_off))
-        c0 = max(0, int(win.col_off))
-        r1 = min(delta_ndvi.shape[0], r0 + max(1, int(win.height)))
-        c1 = min(delta_ndvi.shape[1], c0 + max(1, int(win.width)))
-        sub_mask = cleaned[r0:r1, c0:c1]
+            minx, miny, maxx, maxy = poly_utm.bounds
+            win = from_bounds(minx, miny, maxx, maxy, transform=transform)
+            r0 = max(0, int(win.row_off))
+            c0 = max(0, int(win.col_off))
+            r1 = min(delta_ndvi.shape[0], r0 + max(1, int(win.height)))
+            c1 = min(delta_ndvi.shape[1], c0 + max(1, int(win.width)))
+            sub_mask = cleaned[r0:r1, c0:c1]
 
-        def _mean(arr):
-            v = arr[r0:r1, c0:c1][sub_mask]
-            return float(np.nanmean(v)) if v.size > 0 else float(np.nanmean(arr[r0:r1, c0:c1]))
+            def _mean(arr: np.ndarray, _r0=r0, _r1=r1, _c0=c0, _c1=c1) -> float:
+                values = arr[_r0:_r1, _c0:_c1][sub_mask]
+                return float(np.nanmean(values)) if values.size and np.isfinite(values).any() else float("nan")
 
-        m_dndvi = _mean(delta_ndvi)
-        m_dnbr = _mean(delta_nbr)
-        m_dndmi = _mean(delta_ndmi)
-        m_base = _mean(base_ndvi)
-        m_latest = _mean(latest_ndvi)
+            m_dndvi, m_dnbr, m_dndmi = _mean(delta_ndvi), _mean(delta_nbr), _mean(delta_ndmi)
+            if m_dndvi <= -0.40 and m_dnbr <= -0.35:
+                severity = "high"
+            elif m_dndvi <= -0.30 and m_dnbr <= -0.25:
+                severity = "medium"
+            else:
+                severity = "low"
 
-        if m_dndvi <= -0.40 and m_dnbr <= -0.35:
-            severity = "high"
-        elif m_dndvi <= -0.30 and m_dnbr <= -0.25:
-            severity = "medium"
-        else:
-            severity = "low"
-
-        geom_4326 = transform_geom(crs, "EPSG:4326", mapping(poly_simple), precision=6)
-        alerts.append({
-            "area_ha": round(area_ha, 2),
-            "ndvi_delta": round(m_dndvi, 4),
-            "nbr_delta": round(m_dnbr, 4),
-            "ndmi_delta": round(m_dndmi, 4),
-            "baseline_ndvi": round(m_base, 4),
-            "latest_ndvi": round(m_latest, 4),
-            "severity": severity,
-            "geom_4326": geom_4326,
-        })
+            alerts.append({
+                "area_ha": round(area_ha, 2),
+                "ndvi_delta": _finite(m_dndvi),
+                "nbr_delta": _finite(m_dnbr),
+                "ndmi_delta": _finite(m_dndmi),
+                "baseline_ndvi": _finite(_mean(base_ndvi)),
+                "latest_ndvi": _finite(_mean(latest_ndvi)),
+                "severity": severity,
+                "geom_4326": transform_geom(crs, "EPSG:4326", mapping(poly_simple), precision=6),
+            })
 
     alerts.sort(key=lambda a: a["area_ha"], reverse=True)
     return alerts
@@ -287,41 +251,29 @@ def polygonize_alerts(
 
 def export_geojson(alerts: List[dict], aoi_name: str, detected_date: str, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    features = []
-    for idx, a in enumerate(alerts, start=1):
-        features.append({
+    features = [
+        {
             "type": "Feature",
             "id": idx,
             "properties": {
                 "id": idx,
                 "aoi_name": aoi_name,
                 "detected_date": detected_date,
-                "severity": a["severity"],
-                "area_ha": a["area_ha"],
-                "ndvi_delta": a["ndvi_delta"],
-                "nbr_delta": a["nbr_delta"],
-                "ndmi_delta": a["ndmi_delta"],
-                "baseline_ndvi": a["baseline_ndvi"],
-                "latest_ndvi": a["latest_ndvi"],
+                **{key: a[key] for key in ALERT_FIELDS},
             },
             "geometry": a["geom_4326"],
-        })
+        }
+        for idx, a in enumerate(alerts, start=1)
+    ]
     fc = {"type": "FeatureCollection", "name": f"{aoi_name}_deforestation_alerts", "features": features}
     out_path.write_text(json.dumps(fc), encoding="utf-8")
 
 
-def save_alerts_postgis(alerts: List[dict], aoi_name: str, detected_date: str, source_item_id: str | None) -> int:
-    db_url = os.getenv("DATABASE_URL")
-    if not db_url:
-        raise RuntimeError("DATABASE_URL belum diset.")
-
-    with psycopg.connect(db_url) as conn:
+def save_alerts_postgis(alerts: List[dict], aoi_name: str, detected_date: str, source_item_id: Optional[str]) -> int:
+    with psycopg.connect(require_db_url()) as conn:
         with conn.cursor() as cur:
-            # Pastikan kolom multi-indeks tersedia
-            cur.execute("ALTER TABLE deforestation_alerts ADD COLUMN IF NOT EXISTS nbr_delta DOUBLE PRECISION")
-            cur.execute("ALTER TABLE deforestation_alerts ADD COLUMN IF NOT EXISTS ndmi_delta DOUBLE PRECISION")
-            cur.execute("ALTER TABLE deforestation_alerts ADD COLUMN IF NOT EXISTS baseline_ndvi DOUBLE PRECISION")
-            cur.execute("ALTER TABLE deforestation_alerts ADD COLUMN IF NOT EXISTS latest_ndvi DOUBLE PRECISION")
+            for column in ("nbr_delta", "ndmi_delta", "baseline_ndvi", "latest_ndvi"):
+                cur.execute(f"ALTER TABLE deforestation_alerts ADD COLUMN IF NOT EXISTS {column} DOUBLE PRECISION")
 
             cur.execute("DELETE FROM deforestation_alerts WHERE aoi_name = %s", (aoi_name,))
             for a in alerts:
@@ -339,24 +291,54 @@ def save_alerts_postgis(alerts: List[dict], aoi_name: str, detected_date: str, s
                     )
                     """,
                     (
-                        aoi_name,
-                        source_item_id,
-                        detected_date,
-                        a["ndvi_delta"],
-                        a["nbr_delta"],
-                        a["ndmi_delta"],
-                        a["baseline_ndvi"],
-                        a["latest_ndvi"],
-                        a["severity"],
-                        a["area_ha"],
-                        json.dumps(a["geom_4326"]),
+                        aoi_name, source_item_id, detected_date,
+                        a["ndvi_delta"], a["nbr_delta"], a["ndmi_delta"], a["baseline_ndvi"], a["latest_ndvi"],
+                        a["severity"], a["area_ha"], json.dumps(a["geom_4326"]),
                     ),
                 )
         conn.commit()
     return len(alerts)
 
 
-def main():
+def build_alert_item(
+    *,
+    collection_id: str,
+    aoi_name: str,
+    grid: Grid,
+    base_scenes: List[Scene],
+    latest_scenes: List[Scene],
+    when: datetime,
+    s3_uris: Dict[str, str],
+    local_paths: Dict[str, Path],
+    mode_used: str,
+    parameters: dict,
+    stats: dict,
+) -> dict:
+    slug = slugify(aoi_name, "aoi")
+    start, end = scene_times(base_scenes + latest_scenes)
+    assets = {
+        "ndvi_delta": float_asset(s3_uris["ndvi_delta"], "NDVI delta (T1 - T0)", public_url_for(local_paths["ndvi_delta"])),
+        "nbr_delta": float_asset(s3_uris["nbr_delta"], "NBR delta (T1 - T0)", public_url_for(local_paths["nbr_delta"])),
+        "alerts": geojson_asset(s3_uris["alerts"], "Poligon alert deforestasi", public_url_for(local_paths["alerts"])),
+    }
+    return build_raster_item(
+        f"{slug}-{when.date().isoformat()}", collection_id, local_stac_url(), grid, when,
+        assets=assets, start=start, end=end, bbox_4326=grid_bbox_4326(grid),
+        platforms=scene_platforms(base_scenes + latest_scenes),
+        lineage={
+            "method": "multi-index change detection on nanmedian composites",
+            "source": {"api": upstream_stac_url(), "collection": upstream_collection()},
+            "parameters": {"cloud_mask_mode": mode_used, **parameters},
+            "scenes": {
+                "baseline": [scene_record(s) for s in base_scenes],
+                "latest": [scene_record(s) for s in latest_scenes],
+            },
+            "statistics": stats,
+        },
+    )
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description="Multi-Index Deforestation Detection (NDVI + NBR + NDMI)")
     parser.add_argument("--bbox", default=os.getenv("DEFAULT_BBOX", "113.85,-2.25,113.95,-2.15"))
     parser.add_argument("--aoi-name", default="kalimantan-sample")
@@ -366,7 +348,9 @@ def main():
     parser.add_argument("--latest-end", default="2025-12-31")
     parser.add_argument("--max-cloud", type=float, default=30.0)
     parser.add_argument("--scenes-per-period", type=int, default=4)
-    parser.add_argument("--cloud-buffer-px", type=int, default=5, help="Buffer dilasi awan/bayangan (piksel 10m)")
+    parser.add_argument("--cloud-mask-mode", choices=CLOUD_MASK_MODES, default="scl_cloud_prob")
+    parser.add_argument("--cloud-prob-threshold", type=int, default=20, help="Ambang cloud probability 0-100")
+    parser.add_argument("--cloud-buffer-px", type=int, default=5, help="Buffer dilasi awan/bayangan (piksel 10 m)")
     parser.add_argument("--baseline-min-ndvi", type=float, default=0.60)
     parser.add_argument("--baseline-min-nbr", type=float, default=0.45)
     parser.add_argument("--baseline-min-ndmi", type=float, default=0.15)
@@ -374,15 +358,19 @@ def main():
     parser.add_argument("--drop-nbr", type=float, default=-0.20)
     parser.add_argument("--drop-ndmi", type=float, default=-0.15)
     parser.add_argument("--latest-max-ndvi", type=float, default=0.55)
+    parser.add_argument("--water-mndwi", type=float, default=0.0, help="Piksel dengan MNDWI di atas nilai ini dimasker sebagai air")
     parser.add_argument("--min-area-ha", type=float, default=0.5)
-    parser.add_argument("--out-dir", default="/data/output")
+    parser.add_argument("--max-pixels", type=int, default=DEFAULT_MAX_PIXELS, help="Batas piksel 10 m (proses full di memori)")
+    parser.add_argument("--out-dir", default=os.getenv("OUT_DIR", "/data/output"))
+    parser.add_argument("--io-workers", type=int, default=io_workers(), help="Thread baca remote (paralel I/O)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    t0 = time.perf_counter()
+    t_start = time.perf_counter()
     bbox = parse_bbox(args.bbox)
-    stac_url = os.getenv("STAC_API_URL", "https://earth-search.aws.element84.com/v1")
-    catalog = Client.open(stac_url)
+    assert_aoi_size(bbox, args.max_pixels)
+    if args.scenes_per_period < 1 or args.io_workers < 1:
+        parser.error("--scenes-per-period dan --io-workers minimal 1")
 
     print("=== Multi-Index Deforestation Detection (NDVI + NBR + NDMI) ===")
     print(f"AOI      : {args.aoi_name} | BBOX: {bbox}")
@@ -391,32 +379,62 @@ def main():
     print(
         f"Rule     : Forest(NDVI>={args.baseline_min_ndvi}, NBR>={args.baseline_min_nbr}, NDMI>={args.baseline_min_ndmi}) "
         f"& Drop(dNDVI<={args.drop_ndvi}, dNBR<={args.drop_nbr}, dNDMI<={args.drop_ndmi}) "
-        f"& LatestNDVI<={args.latest_max_ndvi} | Min {args.min_area_ha} ha\n"
+        f"& LatestNDVI<={args.latest_max_ndvi} | Min {args.min_area_ha} ha"
     )
 
-    baseline_items = search_best_items(catalog, bbox, args.baseline_start, args.baseline_end, args.max_cloud, args.scenes_per_period)
-    latest_items = search_best_items(catalog, bbox, args.latest_start, args.latest_end, args.max_cloud, args.scenes_per_period)
+    catalog = open_catalog()
+    wanted = max(args.scenes_per_period * 4, args.scenes_per_period + 3)
+    found_base = find_candidates(catalog, bbox, args.baseline_start, args.baseline_end, args.max_cloud, wanted)
+    found_latest = find_candidates(catalog, bbox, args.latest_start, args.latest_end, args.max_cloud, wanted)
+    if not found_base.items or not found_latest.items:
+        raise RuntimeError(
+            f"Scene kurang (baseline={len(found_base.items)}, terbaru={len(found_latest.items)}). "
+            "Perluas tanggal atau naikkan --max-cloud."
+        )
+    anchor = next((item for item in found_base.items + found_latest.items if "red" in (item.assets or {})), None)
+    if anchor is None:
+        raise RuntimeError("Tidak ada scene dengan band B04 (anchor grid).")
+    grid = grid_for_bbox(anchor.assets["red"].href, bbox)
+    crs, transform, height, width = grid
+    if height * width > args.max_pixels:
+        raise RuntimeError(f"Grid hasil ({width}x{height} px) melebihi batas {args.max_pixels} piksel; perkecil bbox.")
 
-    if not baseline_items or not latest_items:
-        raise RuntimeError(f"Scene kurang (baseline={len(baseline_items)}, latest={len(latest_items)}).")
+    notes: List[str] = []
+    with ThreadPoolExecutor(max_workers=args.io_workers) as pool:
+        base_scenes = rank_candidates(found_base.items, INDEX_BANDS, grid, args.scenes_per_period, pool, notes=notes)
+        latest_scenes = rank_candidates(found_latest.items, INDEX_BANDS, grid, args.scenes_per_period, pool, notes=notes)
+        if not base_scenes or not latest_scenes:
+            raise RuntimeError("Tidak ada scene dengan band yang dibutuhkan. " + " ".join(notes))
+        mode_used = resolve_cloud_mask(
+            {"baseline": base_scenes, "latest": latest_scenes}, args.cloud_mask_mode, grid,
+            args.cloud_prob_threshold, pool, notes,
+        )
 
-    print(f"[1/4] Composite baseline ({len(baseline_items)} scene, 6 band + cloud buffer {args.cloud_buffer_px*10}m):")
-    base, ref_grid = build_multi_index_composite(baseline_items, bbox, cloud_buffer_px=args.cloud_buffer_px)
+        def show(label: str, scenes: List[Scene]) -> None:
+            for scene in scenes:
+                when = scene.datetime.date() if scene.datetime is not None else "-"
+                cloud = f"{scene.cloud_cover:.1f}" if scene.cloud_cover is not None else "-"
+                print(f"    - {scene.id} ({when}, cloud {cloud}%, valid AOI {scene.aoi_valid_pct}%, mask {scene.cloud_mask})")
 
-    print(f"\n[2/4] Composite terbaru ({len(latest_items)} scene, 6 band + cloud buffer {args.cloud_buffer_px*10}m):")
-    latest, _ = build_multi_index_composite(latest_items, bbox, ref_grid=ref_grid, cloud_buffer_px=args.cloud_buffer_px)
+        print(f"\n[1/4] Composite baseline ({len(base_scenes)} scene) | grid {width}x{height} px | mask: {mode_used}")
+        show("baseline", base_scenes)
+        base = composite_indices(
+            base_scenes, grid, pool, args.cloud_prob_threshold, args.cloud_buffer_px, args.water_mndwi
+        )
 
-    crs, transform, _ = ref_grid
+        print(f"\n[2/4] Composite terbaru ({len(latest_scenes)} scene)")
+        show("latest", latest_scenes)
+        latest = composite_indices(
+            latest_scenes, grid, pool, args.cloud_prob_threshold, args.cloud_buffer_px, args.water_mndwi
+        )
+
     delta_ndvi = (latest["ndvi"] - base["ndvi"]).astype(np.float32)
     delta_nbr = (latest["nbr"] - base["nbr"]).astype(np.float32)
     delta_ndmi = (latest["ndmi"] - base["ndmi"]).astype(np.float32)
 
-    valid_both = (
-        ~np.isnan(base["ndvi"]) & ~np.isnan(latest["ndvi"])
-        & ~np.isnan(base["nbr"]) & ~np.isnan(latest["nbr"])
-        & ~np.isnan(base["ndmi"]) & ~np.isnan(latest["ndmi"])
-    )
-
+    valid_both = np.ones((height, width), dtype=bool)
+    for key in INDICES:
+        valid_both &= np.isfinite(base[key]) & np.isfinite(latest[key])
     was_forest = (
         (base["ndvi"] >= args.baseline_min_ndvi)
         & (base["nbr"] >= args.baseline_min_nbr)
@@ -430,49 +448,87 @@ def main():
     )
     deforest_mask = valid_both & was_forest & true_loss
 
-    print(f"\n[3/4] Analisis Multi-Indeks & Vektorisasi:")
-    print(f"  Valid overlap   : {np.count_nonzero(valid_both):,} / {delta_ndvi.size:,} px")
+    print("\n[3/4] Analisis Multi-Indeks & Vektorisasi:")
+    print(f"  Valid overlap   : {np.count_nonzero(valid_both):,} / {deforest_mask.size:,} px")
     print(f"  Area hutan base : {np.count_nonzero(valid_both & was_forest):,} px")
     print(f"  Piksel loss     : {np.count_nonzero(deforest_mask):,} px")
 
     alerts = polygonize_alerts(
-        deforest_mask, delta_ndvi, delta_nbr, delta_ndmi, base["ndvi"], latest["ndvi"],
-        crs, transform, args.min_area_ha,
+        deforest_mask, delta_ndvi, delta_nbr, delta_ndmi, base["ndvi"], latest["ndvi"], crs, transform, args.min_area_ha
     )
     total_ha = round(sum(a["area_ha"] for a in alerts), 2)
     by_sev = {s: sum(1 for a in alerts if a["severity"] == s) for s in ("high", "medium", "low")}
-    print(f"  Poligon bersih  : {len(alerts)} poligon (total {total_ha} ha) | High={by_sev['high']}, Med={by_sev['medium']}, Low={by_sev['low']}")
+    print(
+        f"  Poligon bersih  : {len(alerts)} poligon (total {total_ha} ha) | "
+        f"High={by_sev['high']}, Med={by_sev['medium']}, Low={by_sev['low']}"
+    )
 
+    latest_times = [s.datetime for s in latest_scenes if s.datetime is not None]
+    when = max(latest_times) if latest_times else datetime.now(timezone.utc)
+    detected_date = when.date().isoformat()
+    slug = slugify(args.aoi_name, "aoi")
     out_dir = Path(args.out_dir)
-    detected_date = latest_items[0].datetime.date().isoformat()
-
-    ndvi_delta_path = out_dir / f"{args.aoi_name}_ndvi_delta.tif"
-    nbr_delta_path = out_dir / f"{args.aoi_name}_nbr_delta.tif"
-    geojson_path = out_dir / f"{args.aoi_name}_deforestation_alerts.geojson"
-
-    s1 = write_cog(delta_ndvi, crs, transform, ndvi_delta_path, "NDVI_DELTA")
-    s2 = write_cog(delta_nbr, crs, transform, nbr_delta_path, "NBR_DELTA")
-    export_geojson(alerts, args.aoi_name, detected_date, geojson_path)
-
-    print(f"  GeoJSON vektor  : {geojson_path} ({geojson_path.stat().st_size/1024:.1f} KB)")
-    print(f"  Delta COGs      : NDVI ({s1/1024:.1f} KB) | NBR ({s2/1024:.1f} KB)")
+    paths = {
+        "ndvi_delta": out_dir / f"{slug}_ndvi_delta.tif",
+        "nbr_delta": out_dir / f"{slug}_nbr_delta.tif",
+        "alerts": out_dir / f"{slug}_deforestation_alerts.geojson",
+    }
+    export_geojson(alerts, args.aoi_name, detected_date, paths["alerts"])
+    s1 = write_band_cog(delta_ndvi, grid, paths["ndvi_delta"], "NDVI_DELTA")
+    s2 = write_band_cog(delta_nbr, grid, paths["nbr_delta"], "NBR_DELTA")
+    print(f"  GeoJSON vektor  : {paths['alerts']} ({paths['alerts'].stat().st_size / 1024:.1f} KB)")
+    print(f"  Delta COGs      : NDVI ({s1 / 1024:.1f} KB) | NBR ({s2 / 1024:.1f} KB)")
+    for note in notes:
+        print(f"  Catatan: {note}")
 
     if not args.dry_run:
-        print(f"\n[4/4] Upload ke MinIO & simpan ke PostGIS `deforestation_alerts`...")
-        s3_ndvi = upload_to_minio(ndvi_delta_path, f"delta/{args.aoi_name}_ndvi_delta.tif")
-        s3_nbr = upload_to_minio(nbr_delta_path, f"delta/{args.aoi_name}_nbr_delta.tif")
-        source_id = latest_items[0].id
-        with psycopg.connect(os.getenv("DATABASE_URL")) as conn:
+        print("\n[4/4] Upload ke MinIO, simpan PostGIS & publish STAC ...")
+        s3_uris = {
+            "ndvi_delta": upload_to_minio(paths["ndvi_delta"], f"delta/{slug}_ndvi_delta.tif"),
+            "nbr_delta": upload_to_minio(paths["nbr_delta"], f"delta/{slug}_nbr_delta.tif"),
+            "alerts": upload_to_minio(paths["alerts"], f"delta/{slug}_deforestation_alerts.geojson"),
+        }
+        stac_url = local_stac_url()
+        alerts_collection = ensure_collection("alerts", stac_url, grid_bbox_4326(grid))
+        item = build_alert_item(
+            collection_id=alerts_collection,
+            aoi_name=args.aoi_name, grid=grid, base_scenes=base_scenes, latest_scenes=latest_scenes, when=when,
+            s3_uris=s3_uris, local_paths=paths, mode_used=mode_used,
+            parameters={
+                "baseline": [args.baseline_start, args.baseline_end],
+                "latest": [args.latest_start, args.latest_end],
+                "max_cloud": args.max_cloud,
+                "cloud_prob_threshold": args.cloud_prob_threshold,
+                "cloud_buffer_px": args.cloud_buffer_px,
+                "thresholds": {
+                    "baseline_min_ndvi": args.baseline_min_ndvi, "baseline_min_nbr": args.baseline_min_nbr,
+                    "baseline_min_ndmi": args.baseline_min_ndmi, "drop_ndvi": args.drop_ndvi,
+                    "drop_nbr": args.drop_nbr, "drop_ndmi": args.drop_ndmi,
+                    "latest_max_ndvi": args.latest_max_ndvi, "water_mndwi": args.water_mndwi,
+                    "min_area_ha": args.min_area_ha,
+                },
+            },
+            stats={"alerts": len(alerts), "alert_area_ha": total_ha, "severity": by_sev},
+        )
+
+        source_id: Optional[str] = latest_scenes[0].id
+        with psycopg.connect(require_db_url()) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM sentinel_scenes WHERE item_id = %s", (source_id,))
                 if cur.fetchone() is None:
                     source_id = None
-        saved = save_alerts_postgis(alerts, args.aoi_name, detected_date, source_id)
-        print(f"  MinIO           : {s3_ndvi} & {s3_nbr}")
-        print(f"  PostGIS alerts  : {saved} poligon tersimpan (detected_date={detected_date})")
+        saved = save_alerts_postgis(alerts, slug, detected_date, source_id)
+        item_url = publish_stac_item(stac_url, item)
+        extend_collection_extent(
+            stac_url, alerts_collection, tuple(item["bbox"]),
+            item["properties"]["start_datetime"], item["properties"]["end_datetime"],
+        )
+        print(f"  MinIO           : {s3_uris['ndvi_delta']} & {s3_uris['nbr_delta']}")
+        print(f"  PostGIS alerts  : {saved} poligon tersimpan (aoi_name={slug}, detected_date={detected_date})")
+        print(f"  STAC Item       : {item_url}")
 
-    elapsed = round(time.perf_counter() - t0, 2)
-    print(f"\nSelesai dalam {elapsed}s! Hard refresh http://localhost:8088 untuk melihat hasil vektor terbaru.")
+    web = os.getenv("PUBLIC_WEB_URL", "http://localhost:8088") or "http://localhost:8088"
+    print(f"\nSelesai dalam {round(time.perf_counter() - t_start, 2)}s (peak RSS {peak_rss_mb()} MB). Muat ulang {web}.")
 
 
 if __name__ == "__main__":

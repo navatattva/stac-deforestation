@@ -1,16 +1,25 @@
 """
-FastAPI Async Background Worker untuk generate sepasang Multi-Band Composite COG (T0 & T1)
-dari STAC API (AWS Earth Search, tanpa GEE & tanpa GCS).
+FastAPI Background Worker: pasangan Composite COG (T0 & T1) dari STAC API (AWS Earth Search).
 
 Endpoints:
   GET  /health
+  GET  /config
   GET  /jobs
   GET  /jobs/{job_id}
   POST /jobs/composite
+  GET  /alerts
+  GET  /alerts/{file_name}
+
+Catatan keamanan & batas:
+  - AOI dibatasi MAX_AOI_PIXELS (default 30 juta piksel 10 m) dan antrean dibatasi MAX_QUEUED_JOBS.
+  - Bila env API_KEY terisi, semua endpoint /jobs* dan /alerts* wajib membawa header X-API-Key.
+  - Metadata job (jobs.json) disimpan di JOBS_DIR (bukan di folder yang diekspor nginx); hanya hasil
+    COG di OUT_DIR/jobs/<job_id>/ yang dilayani lewat /exports/jobs/<job_id>/.
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -23,54 +32,79 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
-import numpy as np
-import rasterio
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from numpy.lib.stride_tricks import sliding_window_view
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from pystac_client import Client
-from rasterio.enums import Resampling
-from rasterio.features import geometry_mask
-from rasterio.warp import transform_bounds, transform_geom
-from rasterio.windows import from_bounds
-from rio_cogeo.cogeo import cog_translate
-from rio_cogeo.profiles import cog_profiles
+from rasterio.warp import transform_geom
 from shapely.geometry import mapping, shape
+from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
 from download_sentinel_cog import (
-    _get_scale_offset,
-    _http_json,
-    ensure_stac_collection,
+    BAND_TO_ASSET,
+    DEFAULT_BANDS,
+    BBox,
+    assert_aoi_size,
+    build_composite_item,
+    choose_strip_rows,
+    collection_ids,
+    ensure_collection,
+    extend_collection_extent,
+    find_candidates,
+    grid_bbox_4326,
+    grid_for_bbox,
+    io_workers,
+    local_stac_url,
+    max_aoi_pixels,
+    normalize_bands,
+    open_catalog,
+    parse_date,
+    peak_rss_mb,
+    public_url_for,
+    publish_stac_item,
+    rank_candidates,
+    reflectance_composite,
+    register_scene_row,
+    resolve_cloud_mask,
+    slugify,
     upload_to_minio,
+    validate_bbox,
+    write_composite_cog,
 )
 
 load_dotenv()
 
-BAND_TO_ASSET = {
-    "B02": ("blue", "B02_Blue"),
-    "B03": ("green", "B03_Green"),
-    "B04": ("red", "B04_Red"),
-    "B05": ("rededge1", "B05_RedEdge1"),
-    "B06": ("rededge2", "B06_RedEdge2"),
-    "B07": ("rededge3", "B07_RedEdge3"),
-    "B08": ("nir", "B08_NIR"),
-    "B8A": ("nir08", "B8A_NIR08"),
-    "B11": ("swir16", "B11_SWIR16"),
-    "B12": ("swir22", "B12_SWIR22"),
-}
-
-CLOUD_SHADOW_SCL = (3, 8, 9, 10)
-ALWAYS_INVALID_SCL = (0, 1, 2, 11)
-
 OUT_ROOT = Path(os.getenv("OUT_DIR", "/data/output"))
-JOBS_ROOT = OUT_ROOT / "jobs"
-JOBS_FILE = JOBS_ROOT / "jobs.json"
-JOBS_ROOT.mkdir(parents=True, exist_ok=True)
+JOBS_OUTPUT_ROOT = OUT_ROOT / "jobs"
+TERMINAL = ("completed", "failed")
+ALERT_FILE_RE = re.compile(r"^(?P<aoi>[A-Za-z0-9._-]+)_deforestation_alerts\.geojson$")
 
-app = FastAPI(title="Deforest Composite Generator API", version="1.0.0")
+API_KEY = os.getenv("API_KEY", "").strip()
+MAX_WORKERS = max(1, int(os.getenv("API_MAX_WORKERS", "1") or 1))
+MAX_QUEUED_JOBS = max(1, int(os.getenv("MAX_QUEUED_JOBS", "5") or 5))
+
+
+def _jobs_meta_dir() -> Path:
+    for candidate in (Path(os.getenv("JOBS_DIR", "/data/jobs")), Path(tempfile.gettempdir()) / "deforest-jobs"):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            (candidate / ".write-test").touch()
+            (candidate / ".write-test").unlink()
+            return candidate
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir())
+
+
+JOBS_FILE = _jobs_meta_dir() / "jobs.json"
+try:
+    JOBS_OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
+
+app = FastAPI(title="Deforest Composite Generator API", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -78,25 +112,35 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-MAX_WORKERS = int(os.getenv("API_MAX_WORKERS", "1"))
 executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
 jobs_lock = threading.Lock()
 jobs_store: Dict[str, dict] = {}
 
 
 def _load_jobs() -> None:
-    if JOBS_FILE.exists():
-        try:
-            data = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                jobs_store.update(data)
-        except Exception:
-            pass
+    if not JOBS_FILE.exists():
+        return
+    try:
+        data = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    for job_id, record in data.items():
+        if not isinstance(record, dict):
+            continue
+        if record.get("status") not in TERMINAL:
+            record["status"] = "failed"
+            record["error"] = "Worker berhenti/restart saat job berjalan; silakan jalankan ulang."
+            record["step_message"] = record["error"]
+        jobs_store[job_id] = record
 
 
 def _save_jobs() -> None:
-    JOBS_ROOT.mkdir(parents=True, exist_ok=True)
-    JOBS_FILE.write_text(json.dumps(jobs_store, indent=2), encoding="utf-8")
+    JOBS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = JOBS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(jobs_store, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, JOBS_FILE)
 
 
 def _update_job(job_id: str, **fields) -> None:
@@ -110,6 +154,11 @@ def _update_job(job_id: str, **fields) -> None:
 _load_jobs()
 
 
+def _authorize(api_key: Optional[str]) -> None:
+    if API_KEY and not hmac.compare_digest((api_key or "").strip(), API_KEY):
+        raise HTTPException(status_code=401, detail="API key tidak valid (header X-API-Key).")
+
+
 class CompositeJobRequest(BaseModel):
     job_name: str = Field(default="aoi-sample", max_length=64)
     bbox: Optional[List[float]] = Field(default=None, description="[min_lon, min_lat, max_lon, max_lat]")
@@ -118,7 +167,7 @@ class CompositeJobRequest(BaseModel):
     t0_end: str = Field(default="2022-12-31")
     t1_start: str = Field(default="2025-01-01")
     t1_end: str = Field(default="2025-12-31")
-    bands: List[str] = Field(default=["B02", "B03", "B04", "B08", "B11", "B12"])
+    bands: List[str] = Field(default=list(DEFAULT_BANDS))
     max_cloud: float = Field(default=30.0, ge=1.0, le=100.0)
     scenes_per_period: int = Field(default=4, ge=1, le=10)
     cloud_buffer_px: int = Field(default=5, ge=0, le=15)
@@ -128,369 +177,186 @@ class CompositeJobRequest(BaseModel):
     publish_stac: bool = Field(default=True)
 
 
-def _slugify(name: str) -> str:
-    clean = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip()).strip("-")
-    return clean.lower()[:48] or "aoi-sample"
-
-
-def _extract_aoi(req: CompositeJobRequest) -> Tuple[Tuple[float, float, float, float], Optional[dict]]:
-    if req.geojson:
-        g = req.geojson
-        gtype = g.get("type")
+def _geometry_from_geojson(g: Dict[str, Any]) -> BaseGeometry:
+    gtype = g.get("type") if isinstance(g, dict) else None
+    try:
         if gtype == "FeatureCollection":
-            geoms = [shape(f["geometry"]) for f in g.get("features", []) if f.get("geometry")]
+            geoms = [shape(f["geometry"]) for f in g.get("features") or [] if isinstance(f, dict) and f.get("geometry")]
             if not geoms:
                 raise ValueError("GeoJSON FeatureCollection tidak memiliki geometry.")
-            merged = unary_union(geoms)
-        elif gtype == "Feature":
-            merged = shape(g["geometry"])
-        else:
-            merged = shape(g)
+            return unary_union(geoms)
+        if gtype == "Feature":
+            return shape(g["geometry"])
+        if gtype in ("Polygon", "MultiPolygon"):
+            return shape(g)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"GeoJSON tidak valid: {type(exc).__name__}: {exc}") from exc
+    raise ValueError(f"GeoJSON tidak didukung (type={gtype}). Kirim Polygon/MultiPolygon/Feature/FeatureCollection.")
+
+
+def _extract_aoi(req: CompositeJobRequest) -> Tuple[BBox, Optional[dict]]:
+    if req.geojson:
+        merged = _geometry_from_geojson(req.geojson)
+        if not isinstance(merged, BaseGeometry) or merged.is_empty or merged.geom_type not in ("Polygon", "MultiPolygon"):
+            raise ValueError("AOI harus berupa Polygon atau MultiPolygon yang tidak kosong.")
+        if not merged.is_valid:
+            merged = merged.buffer(0)
+        if merged.is_empty:
+            raise ValueError("Geometri AOI tidak valid.")
         minx, miny, maxx, maxy = merged.bounds
-        return (minx, miny, maxx, maxy), mapping(merged)
+        return validate_bbox((minx, miny, maxx, maxy)), mapping(merged)
 
     if req.bbox and len(req.bbox) == 4:
-        minx, miny, maxx, maxy = [float(v) for v in req.bbox]
-        if minx >= maxx or miny >= maxy:
-            raise ValueError("BBOX tidak valid: min harus lebih kecil dari max.")
-        return (minx, miny, maxx, maxy), None
+        return validate_bbox(tuple(float(v) for v in req.bbox)), None
 
     raise ValueError("Harus menyertakan bbox atau geojson.")
 
 
-def _binary_dilate(mask: np.ndarray, radius: int) -> np.ndarray:
-    if radius <= 0:
-        return mask
-    k = 2 * radius + 1
-    padded = np.pad(mask.astype(bool), radius, mode="constant", constant_values=False)
-    return sliding_window_view(padded, (k, k)).any(axis=(-2, -1))
-
-
-def _read_asset_band(asset, bbox_4326: Tuple[float, float, float, float], target_shape=None, resampling=Resampling.bilinear):
-    with rasterio.Env(
-        GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
-        GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
-        CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif,.tiff",
-    ):
-        with rasterio.open(asset.href) as src:
-            bounds_crs = transform_bounds("EPSG:4326", src.crs, *bbox_4326, densify_pts=21)
-            win = from_bounds(*bounds_crs, transform=src.transform).round_offsets().round_lengths()
-            if target_shape is None:
-                raw = src.read(1, window=win, boundless=True, fill_value=0)
-                return raw, (src.crs, src.window_transform(win), raw.shape)
-            raw = src.read(1, window=win, out_shape=target_shape, resampling=resampling, boundless=True, fill_value=0)
-            return raw, None
-
-
-def _compute_s2cloudless_mask(item, bbox_4326, target_shape, threshold_pct: int) -> Optional[np.ndarray]:
-    """Jalankan s2cloudless (LightGBM) pada 10 band Sentinel-2 (B10 diisi 0 untuk L2A)."""
-    try:
-        from s2cloudless import S2PixelCloudDetector
-    except ImportError:
-        return None
-
-    # Urutan band wajib s2cloudless: B01, B02, B04, B05, B08, B8A, B09, B10, B11, B12
-    s2c_assets = ["coastal", "blue", "red", "rededge1", "nir", "nir08", "nir09", None, "swir16", "swir22"]
-    h, w = target_shape
-    # Downsample ke maks ~512px untuk hemat RAM & cepat di CPU VPS
-    scale_factor = max(1, int(max(h, w) / 512))
-    dh, dw = max(1, h // scale_factor), max(1, w // scale_factor)
-
-    stack = np.zeros((1, dh, dw, len(s2c_assets)), dtype=np.float32)
-    for i, akey in enumerate(s2c_assets):
-        if akey is None or akey not in item.assets:
-            continue
-        raw, _ = _read_asset_band(item.assets[akey], bbox_4326, target_shape=(dh, dw), resampling=Resampling.bilinear)
-        scale, offset = _get_scale_offset(item.assets[akey])
-        stack[0, :, :, i] = np.clip(raw.astype(np.float32) * scale + offset, 0.0, 1.0)
-
-    detector = S2PixelCloudDetector(threshold=threshold_pct / 100.0, average_over=2, dilation_size=1, all_bands=False)
-    # all_bands=False expects 10 bands (B01,B02,B04,B05,B08,B8A,B09,B10,B11,B12)
-    mask_small = detector.get_cloud_masks(stack)[0].astype(bool)
-
-    # Upsample nearest-neighbor kembali ke ukuran target_shape
-    row_idx = (np.arange(h) * dh // h).clip(0, dh - 1)
-    col_idx = (np.arange(w) * dw // w).clip(0, dw - 1)
-    return mask_small[np.ix_(row_idx, col_idx)]
-
-
-def _build_period_composite(
-    items: List,
-    bands: List[str],
-    bbox_4326: Tuple[float, float, float, float],
-    cloud_buffer_px: int,
-    cloud_mask_mode: str = "scl_cloud_prob",
-    cloud_prob_threshold: int = 20,
-    ref_grid=None,
-    on_scene_cb=None,
-):
-    per_band_stacks: Dict[str, List[np.ndarray]] = {b: [] for b in bands}
-
-    for idx, item in enumerate(items, start=1):
-        if on_scene_cb:
-            on_scene_cb(idx, len(items), item.id)
-
-        # Pastikan grid referensi pakai band 10m (red jika ada, else band pertama)
-        anchor_code = "B04" if "B04" in bands else bands[0]
-        anchor_asset_key = BAND_TO_ASSET[anchor_code][0]
-
-        if ref_grid is None:
-            anchor_raw, ref_grid = _read_asset_band(item.assets[anchor_asset_key], bbox_4326, target_shape=None)
-        else:
-            anchor_raw, _ = _read_asset_band(
-                item.assets[anchor_asset_key], bbox_4326, target_shape=ref_grid[2], resampling=Resampling.bilinear
-            )
-
-        target_shape = ref_grid[2]
-        scl_raw, _ = _read_asset_band(item.assets["scl"], bbox_4326, target_shape=target_shape, resampling=Resampling.nearest)
-
-        cloud_core = np.isin(scl_raw, CLOUD_SHADOW_SCL)
-
-        if cloud_mask_mode == "scl_cloud_prob" and "cloud" in item.assets:
-            cld_raw, _ = _read_asset_band(item.assets["cloud"], bbox_4326, target_shape=target_shape, resampling=Resampling.bilinear)
-            cloud_core = cloud_core | (cld_raw > cloud_prob_threshold)
-        elif cloud_mask_mode == "s2cloudless":
-            s2c_mask = _compute_s2cloudless_mask(item, bbox_4326, target_shape, cloud_prob_threshold)
-            if s2c_mask is not None:
-                cloud_core = cloud_core | s2c_mask
-            elif "cloud" in item.assets:
-                cld_raw, _ = _read_asset_band(item.assets["cloud"], bbox_4326, target_shape=target_shape, resampling=Resampling.bilinear)
-                cloud_core = cloud_core | (cld_raw > cloud_prob_threshold)
-
-        cloud_buf = _binary_dilate(cloud_core, cloud_buffer_px)
-        invalid_base = cloud_buf | np.isin(scl_raw, ALWAYS_INVALID_SCL) | (anchor_raw == 0)
-
-        for bcode in bands:
-            asset_key = BAND_TO_ASSET[bcode][0]
-            if bcode == anchor_code:
-                raw = anchor_raw
-            else:
-                raw, _ = _read_asset_band(item.assets[asset_key], bbox_4326, target_shape=target_shape, resampling=Resampling.bilinear)
-
-            scale, offset = _get_scale_offset(item.assets[asset_key])
-            # Harmonisasi PB 04.00+ (offset -0.1) ke [0.0001, 1.0]
-            refl = np.clip(raw.astype(np.float32) * scale + offset, 0.0001, 1.0)
-            refl[invalid_base | (raw == 0)] = np.nan
-            per_band_stacks[bcode].append(refl)
-
-    composites = []
-    with np.errstate(all="ignore"):
-        for bcode in bands:
-            med = np.nanmedian(np.stack(per_band_stacks[bcode], axis=0), axis=0).astype(np.float32)
-            composites.append(med)
-
-    return np.stack(composites, axis=0), ref_grid
-
-
-def _write_multiband_cog(
-    stack_float: np.ndarray,
-    bands: List[str],
-    crs,
-    transform,
-    out_path: Path,
-    scale_mode: str,
-    aoi_geom_4326: Optional[dict],
-) -> Tuple[int, float]:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    height, width = stack_float.shape[1], stack_float.shape[2]
-
-    # Clip ke polygon AOI jika user upload GeoJSON
-    if aoi_geom_4326 is not None:
-        geom_crs = transform_geom("EPSG:4326", crs, aoi_geom_4326)
-        outside = geometry_mask([geom_crs], out_shape=(height, width), transform=transform, invert=False)
-        stack_float = stack_float.copy()
-        stack_float[:, outside] = np.nan
-
-    valid_ratio = round(float(np.count_nonzero(~np.isnan(stack_float[0])) / stack_float[0].size) * 100.0, 1)
-
-    if scale_mode == "uint16":
-        dtype = "uint16"
-        nodata = 0
-        out_arr = np.where(np.isnan(stack_float), 0, np.round(np.clip(stack_float, 0.0001, 1.0) * 10000.0)).astype(np.uint16)
-    else:
-        dtype = "float32"
-        nodata = np.nan
-        out_arr = stack_float.astype(np.float32)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        raw_tif = Path(tmpdir) / "composite_raw.tif"
-        profile = {
-            "driver": "GTiff",
-            "dtype": dtype,
-            "count": len(bands),
-            "width": width,
-            "height": height,
-            "crs": crs,
-            "transform": transform,
-            "nodata": nodata,
-            "compress": "deflate",
-        }
-        with rasterio.open(raw_tif, "w", **profile) as dst:
-            for idx, bcode in enumerate(bands, start=1):
-                dst.write(out_arr[idx - 1], idx)
-                dst.set_band_description(idx, BAND_TO_ASSET[bcode][1])
-
-        cog_profile = cog_profiles.get("deflate")
-        cog_profile.update({"blockxsize": 256, "blockysize": 256})
-        cog_translate(
-            str(raw_tif),
-            str(out_path),
-            cog_profile,
-            in_memory=False,
-            quiet=True,
-            overview_level=4,
-            overview_resampling="average",
-        )
-
-    return out_path.stat().st_size, valid_ratio
-
-
-def _publish_composite_stac(
-    item_id: str,
-    dt_end: str,
-    bbox_4326: Tuple[float, float, float, float],
-    s3_uri: str,
-    bands: List[str],
-    valid_pct: float,
-    size_bytes: int,
-    scenes_used: List[str],
-) -> None:
-    stac_api_url = os.getenv("LOCAL_STAC_API_URL", "http://deforest-stac-api:8080")
-    collection_id = os.getenv("LOCAL_STAC_COLLECTION", "sentinel-2-ndvi")
-    ensure_stac_collection(stac_api_url, collection_id)
-
-    minx, miny, maxx, maxy = bbox_4326
-    stac_item = {
-        "type": "Feature",
-        "stac_version": "1.0.0",
-        "id": item_id,
-        "collection": collection_id,
-        "bbox": [minx, miny, maxx, maxy],
-        "geometry": {
-            "type": "Polygon",
-            "coordinates": [[
-                [minx, miny], [maxx, miny], [maxx, maxy], [minx, maxy], [minx, miny],
-            ]],
-        },
-        "properties": {
-            "datetime": f"{dt_end}T00:00:00Z",
-            "platform": "sentinel-2-composite",
-            "eo:cloud_cover": 0.0,
-            "bands": bands,
-            "scenes_used": scenes_used,
-            "ndvi:valid_ratio_pct": valid_pct,
-            "cog:size_bytes": size_bytes,
-        },
-        "assets": {
-            "multiband": {
-                "href": s3_uri,
-                "type": "image/tiff; application=geotiff; profile=cloud-optimized",
-                "title": f"Composite COG ({','.join(bands)})",
-                "roles": ["data"],
-            }
-        },
-        "links": [],
-    }
-    base = stac_api_url.rstrip("/")
-    status, _ = _http_json("POST", f"{base}/collections/{collection_id}/items", stac_item)
-    if status == 409:
-        _http_json("PUT", f"{base}/collections/{collection_id}/items/{item_id}", stac_item)
+def _validate_request(req: CompositeJobRequest) -> Tuple[BBox, Optional[dict], List[str]]:
+    bbox, aoi_geom = _extract_aoi(req)
+    assert_aoi_size(bbox)
+    bands = normalize_bands(req.bands)
+    for label, start, end in (("T0", req.t0_start, req.t0_end), ("T1", req.t1_start, req.t1_end)):
+        if parse_date(end, f"{label} selesai") < parse_date(start, f"{label} mulai"):
+            raise ValueError(f"Rentang tanggal {label} tidak valid: selesai lebih awal dari mulai.")
+    return bbox, aoi_geom, bands
 
 
 def _run_composite_job(job_id: str, req: CompositeJobRequest) -> None:
     t_start = time.perf_counter()
+    notes: List[str] = []
     try:
-        slug = _slugify(req.job_name)
-        bbox, aoi_geom = _extract_aoi(req)
-
-        # Validasi band
-        bands = [b.strip().upper() for b in req.bands]
-        unknown = [b for b in bands if b not in BAND_TO_ASSET]
-        if unknown:
-            raise ValueError(f"Band tidak dikenal: {unknown}. Didukung: {list(BAND_TO_ASSET.keys())}")
+        slug = slugify(req.job_name)
+        bbox, aoi_geom, bands = _validate_request(req)
+        stac_url = local_stac_url()
+        composites_collection = collection_ids()["composites"]
 
         _update_job(job_id, status="searching", progress_pct=5, step_message="Mencari scene Sentinel-2 di STAC API...")
-
-        stac_url = os.getenv("STAC_API_URL", "https://earth-search.aws.element84.com/v1")
-        catalog = Client.open(stac_url)
-
-        def _search(start_dt: str, end_dt: str):
-            res = catalog.search(
-                collections=["sentinel-2-l2a"],
-                bbox=bbox,
-                datetime=f"{start_dt}/{end_dt}",
-                query={"eo:cloud_cover": {"lt": req.max_cloud}},
-                max_items=40,
-            )
-            items = list(res.items())
-            items.sort(key=lambda i: i.properties.get("eo:cloud_cover", 100.0))
-            return items[: req.scenes_per_period]
-
-        t0_items = _search(req.t0_start, req.t0_end)
-        t1_items = _search(req.t1_start, req.t1_end)
-
-        if not t0_items or not t1_items:
+        catalog = open_catalog()
+        wanted = max(req.scenes_per_period * 4, req.scenes_per_period + 3)
+        found = {
+            "t0": find_candidates(catalog, bbox, req.t0_start, req.t0_end, req.max_cloud, wanted),
+            "t1": find_candidates(catalog, bbox, req.t1_start, req.t1_end, req.max_cloud, wanted),
+        }
+        if not found["t0"].items or not found["t1"].items:
             raise RuntimeError(
-                f"Scene tidak cukup (T0={len(t0_items)}, T1={len(t1_items)}). Perluas tanggal atau naikkan max_cloud."
+                f"Scene tidak cukup (T0={len(found['t0'].items)}, T1={len(found['t1'].items)}). "
+                "Perluas tanggal atau naikkan max_cloud."
             )
+        anchor = next((item for item in found["t0"].items + found["t1"].items if "red" in (item.assets or {})), None)
+        if anchor is None:
+            raise RuntimeError("Tidak ada scene dengan band B04 (anchor grid).")
+        grid = grid_for_bbox(anchor.assets["red"].href, bbox)
+        crs, transform, height, width = grid
+        if height * width > max_aoi_pixels():
+            raise RuntimeError(f"AOI terlalu besar: grid {width}x{height} px melebihi batas {max_aoi_pixels()} piksel.")
+        for label in ("t0", "t1"):
+            if found[label].duplicates:
+                notes.append(f"{label.upper()}: {found[label].duplicates} duplikat akuisisi dilewati.")
+        clip_geom = transform_geom("EPSG:4326", crs, aoi_geom) if aoi_geom is not None else None
+        if req.publish_stac:
+            ensure_collection("composites", stac_url, grid_bbox_4326(grid))
 
-        _update_job(
-            job_id,
-            status="building_t0",
-            progress_pct=15,
-            step_message=f"Streaming & composite T0 ({len(t0_items)} scene, {len(bands)} band)...",
-            t0_scenes=[i.id for i in t0_items],
-            t1_scenes=[i.id for i in t1_items],
-        )
+        results: Dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=io_workers()) as pool:
+            _update_job(job_id, progress_pct=10, step_message="Menilai kandidat scene di atas AOI (piksel valid)...")
+            scenes = {
+                "t0": rank_candidates(found["t0"].items, bands, grid, req.scenes_per_period, pool, notes=notes),
+                "t1": rank_candidates(found["t1"].items, bands, grid, req.scenes_per_period, pool, notes=notes),
+            }
+            if not scenes["t0"] or not scenes["t1"]:
+                raise RuntimeError("Tidak ada scene dengan band yang dibutuhkan. " + " ".join(notes))
+            mode_used = resolve_cloud_mask(
+                scenes, req.cloud_mask_mode, grid, req.cloud_prob_threshold, pool, notes,
+                on_scene=lambda scene: _update_job(
+                    job_id, step_message=f"Menjalankan s2cloudless untuk {scene.id}..."
+                ),
+            )
+            if mode_used != req.cloud_mask_mode:
+                notes.append(f"Cloud mask '{req.cloud_mask_mode}' tidak tersedia penuh; job memakai '{mode_used}'.")
+            _update_job(
+                job_id, cloud_mask_mode_used=mode_used, grid_px=[width, height],
+                t0_scenes=[s.id for s in scenes["t0"]], t1_scenes=[s.id for s in scenes["t1"]],
+            )
+            strip_rows = choose_strip_rows(height, width, req.scenes_per_period * (len(bands) + 2))
 
-        def _cb_t0(idx, total, sid):
-            pct = 15 + int((idx / total) * 30)
-            _update_job(job_id, progress_pct=pct, step_message=f"T0 [{idx}/{total}] streaming {sid}...")
+            for label, status, base_pct in (("t0", "building_t0", 15), ("t1", "building_t1", 50)):
+                n_scenes = len(scenes[label])
+                _update_job(
+                    job_id, status=status, progress_pct=base_pct,
+                    step_message=f"Streaming & composite {label.upper()} ({n_scenes} scene, {len(bands)} band)...",
+                )
 
-        t0_stack, ref_grid = _build_period_composite(
-            t0_items, bands, bbox, req.cloud_buffer_px,
-            cloud_mask_mode=req.cloud_mask_mode,
-            cloud_prob_threshold=req.cloud_prob_threshold,
-            ref_grid=None, on_scene_cb=_cb_t0,
-        )
+                def on_strip(done: int, total: int, label=label, base_pct=base_pct, n_scenes=n_scenes) -> None:
+                    _update_job(
+                        job_id, progress_pct=base_pct + int((done / total) * 28),
+                        step_message=f"{label.upper()}: strip {done}/{total} selesai ({n_scenes} scene, {len(bands)} band)",
+                    )
 
-        _update_job(
-            job_id,
-            status="building_t1",
-            progress_pct=50,
-            step_message=f"Streaming & composite T1 ({len(t1_items)} scene, {len(bands)} band)...",
-        )
+                path = JOBS_OUTPUT_ROOT / job_id / f"{slug}_{label}_composite.tif"
+                stats = write_composite_cog(
+                    path, bands, grid,
+                    reflectance_composite(
+                        scenes[label], grid, bands, req.cloud_prob_threshold, req.cloud_buffer_px,
+                        pool, strip_rows, on_strip,
+                    ),
+                    req.scale_mode, clip_geom, io_workers(),
+                )
+                results[label] = {"path": path, "stats": stats}
 
-        def _cb_t1(idx, total, sid):
-            pct = 50 + int((idx / total) * 30)
-            _update_job(job_id, progress_pct=pct, step_message=f"T1 [{idx}/{total}] streaming {sid}...")
-
-        t1_stack, _ = _build_period_composite(
-            t1_items, bands, bbox, req.cloud_buffer_px,
-            cloud_mask_mode=req.cloud_mask_mode,
-            cloud_prob_threshold=req.cloud_prob_threshold,
-            ref_grid=ref_grid, on_scene_cb=_cb_t1,
-        )
-
-        _update_job(job_id, status="writing", progress_pct=85, step_message="Menulis COG T0 & T1...")
-        crs, transform, _ = ref_grid
-        job_dir = JOBS_ROOT / job_id
-        t0_file = job_dir / f"{slug}_t0_composite.tif"
-        t1_file = job_dir / f"{slug}_t1_composite.tif"
-
-        t0_bytes, t0_valid = _write_multiband_cog(t0_stack, bands, crs, transform, t0_file, req.scale_mode, aoi_geom)
-        t1_bytes, t1_valid = _write_multiband_cog(t1_stack, bands, crs, transform, t1_file, req.scale_mode, aoi_geom)
-
-        stac_ids = []
-        if req.publish_stac and req.scale_mode == "uint16":
+        outputs: Dict[str, Any] = {}
+        stac_ids: List[str] = []
+        if req.publish_stac:
             _update_job(job_id, status="uploading", progress_pct=93, step_message="Upload ke MinIO & publish ke pgSTAC...")
-            t0_s3 = upload_to_minio(t0_file, f"composites/{job_id}/{t0_file.name}")
-            t1_s3 = upload_to_minio(t1_file, f"composites/{job_id}/{t1_file.name}")
-            t0_id = f"{slug}-t0-{req.t0_end}"
-            t1_id = f"{slug}-t1-{req.t1_end}"
-            _publish_composite_stac(t0_id, req.t0_end, bbox, t0_s3, bands, t0_valid, t0_bytes, [i.id for i in t0_items])
-            _publish_composite_stac(t1_id, req.t1_end, bbox, t1_s3, bands, t1_valid, t1_bytes, [i.id for i in t1_items])
-            stac_ids = [t0_id, t1_id]
+        for label, period_end in (("t0", req.t0_end), ("t1", req.t1_end)):
+            path, stats = results[label]["path"], results[label]["stats"]
+            outputs.update({
+                f"{label}_url": f"/exports/jobs/{job_id}/{path.name}",
+                f"{label}_size_mb": round(stats["size_bytes"] / (1024 * 1024), 2),
+                f"{label}_valid_pct": stats["valid_percent"],
+                f"{label}_ndvi_mean": (stats["ndvi"] or {}).get("mean"),
+            })
+            if not req.publish_stac:
+                continue
+            item_id = f"{slug}-{label}-{parse_date(period_end, 'selesai').isoformat()}"
+            s3_uri = upload_to_minio(path, f"composites/{item_id}.tif")
+            item = build_composite_item(
+                item_id=item_id, collection_id=composites_collection, grid=grid,
+                scenes={
+                    "t0": scenes["t0"],
+                    "t1": scenes["t1"],
+                }[label],
+                bands=bands, scale_mode=req.scale_mode, stats=stats, s3_uri=s3_uri,
+                public_href=public_url_for(path),
+                parameters={
+                    "period": [req.t0_start, req.t0_end] if label == "t0" else [req.t1_start, req.t1_end],
+                    "max_cloud": req.max_cloud,
+                    "scenes_per_period": req.scenes_per_period,
+                    "cloud_mask_mode_requested": req.cloud_mask_mode,
+                    "cloud_mask_mode": mode_used,
+                    "cloud_prob_threshold": req.cloud_prob_threshold,
+                    "cloud_buffer_px": req.cloud_buffer_px,
+                    "io_workers": io_workers(),
+                    "search_order": found[label].method,
+                },
+            )
+            register_scene_row(
+                item_id=item_id, collection=composites_collection,
+                acquired_at=item["properties"]["datetime"], cloud_cover=item["properties"].get("eo:cloud_cover"),
+                ndvi_mean=(stats["ndvi"] or {}).get("mean"), s3_uri=s3_uri,
+                size_bytes=stats["size_bytes"], elapsed_seconds=round(time.perf_counter() - t_start, 2),
+                bbox_4326=tuple(item["bbox"]),
+            )
+            publish_stac_item(stac_url, item)
+            extend_collection_extent(
+                stac_url, composites_collection, tuple(item["bbox"]),
+                item["properties"]["start_datetime"] or item["properties"]["datetime"],
+                item["properties"]["end_datetime"] or item["properties"]["datetime"],
+            )
+            stac_ids.append(item_id)
+        outputs["stac_ids"] = stac_ids
 
         elapsed = round(time.perf_counter() - t_start, 2)
         _update_job(
@@ -499,24 +365,18 @@ def _run_composite_job(job_id: str, req: CompositeJobRequest) -> None:
             progress_pct=100,
             step_message=f"Selesai dalam {elapsed}s!",
             elapsed_seconds=elapsed,
-            outputs={
-                "t0_url": f"/exports/jobs/{job_id}/{t0_file.name}",
-                "t1_url": f"/exports/jobs/{job_id}/{t1_file.name}",
-                "t0_size_mb": round(t0_bytes / (1024 * 1024), 2),
-                "t1_size_mb": round(t1_bytes / (1024 * 1024), 2),
-                "t0_valid_pct": t0_valid,
-                "t1_valid_pct": t1_valid,
-                "stac_ids": stac_ids,
-            },
+            peak_rss_mb=peak_rss_mb(),
+            outputs=outputs,
+            warnings=notes,
         )
     except Exception as exc:
-        elapsed = round(time.perf_counter() - t_start, 2)
         _update_job(
             job_id,
             status="failed",
             step_message=f"Gagal: {exc}",
             error=str(exc),
-            elapsed_seconds=elapsed,
+            elapsed_seconds=round(time.perf_counter() - t_start, 2),
+            warnings=notes,
         )
 
 
@@ -525,16 +385,31 @@ def health():
     return {"status": "ok", "jobs_count": len(jobs_store)}
 
 
+@app.get("/config")
+def config():
+    return {
+        "api_key_required": bool(API_KEY),
+        "max_aoi_pixels": max_aoi_pixels(),
+        "max_queued_jobs": MAX_QUEUED_JOBS,
+        "max_workers": MAX_WORKERS,
+        "io_workers": io_workers(),
+        "bands": sorted(BAND_TO_ASSET),
+        "upstream_collection": os.getenv("STAC_COLLECTION", "sentinel-2-c1-l2a"),
+    }
+
+
 @app.get("/jobs")
-def list_jobs():
+def list_jobs(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
+    _authorize(x_api_key)
     with jobs_lock:
         items = list(jobs_store.values())
     items.sort(key=lambda j: j.get("created_at", ""), reverse=True)
-    return {"jobs": items[:30]}
+    return {"jobs": items[:30], "queued": sum(1 for j in items if j.get("status") not in TERMINAL)}
 
 
 @app.get("/jobs/{job_id}")
-def get_job(job_id: str):
+def get_job(job_id: str, x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
+    _authorize(x_api_key)
     with jobs_lock:
         job = jobs_store.get(job_id)
     if not job:
@@ -543,34 +418,79 @@ def get_job(job_id: str):
 
 
 @app.post("/jobs/composite", status_code=202)
-def create_composite_job(req: CompositeJobRequest):
-    # Validasi cepat sebelum masuk queue background
+def create_composite_job(req: CompositeJobRequest, x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
+    _authorize(x_api_key)
     try:
-        bbox, _ = _extract_aoi(req)
+        bbox, _, bands = _validate_request(req)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
-    job_id = uuid.uuid4().hex[:10]
-    now = datetime.now(timezone.utc).isoformat()
-    job_record = {
-        "job_id": job_id,
-        "job_name": req.job_name,
-        "status": "queued",
-        "progress_pct": 0,
-        "step_message": "Antri di background worker...",
-        "bbox": list(bbox),
-        "bands": [b.strip().upper() for b in req.bands],
-        "scale_mode": req.scale_mode,
-        "t0_range": f"{req.t0_start} s/d {req.t0_end}",
-        "t1_range": f"{req.t1_start} s/d {req.t1_end}",
-        "created_at": now,
-        "updated_at": now,
-        "outputs": None,
-        "error": None,
-    }
     with jobs_lock:
-        jobs_store[job_id] = job_record
+        active = sum(1 for j in jobs_store.values() if j.get("status") not in TERMINAL)
+        if active >= MAX_QUEUED_JOBS:
+            raise HTTPException(status_code=429, detail=f"Antrean penuh ({active} job aktif, batas {MAX_QUEUED_JOBS}). Coba lagi nanti.")
+        job_id = uuid.uuid4().hex[:10]
+        now = datetime.now(timezone.utc).isoformat()
+        record = {
+            "job_id": job_id,
+            "job_name": req.job_name,
+            "status": "queued",
+            "progress_pct": 0,
+            "step_message": "Antri di background worker...",
+            "bbox": list(bbox),
+            "bands": bands,
+            "scale_mode": req.scale_mode,
+            "cloud_mask_mode": req.cloud_mask_mode,
+            "t0_range": f"{req.t0_start} s/d {req.t0_end}",
+            "t1_range": f"{req.t1_start} s/d {req.t1_end}",
+            "created_at": now,
+            "updated_at": now,
+            "outputs": None,
+            "error": None,
+            "warnings": [],
+        }
+        jobs_store[job_id] = record
         _save_jobs()
 
     executor.submit(_run_composite_job, job_id, req)
-    return job_record
+    return record
+
+
+def _alert_summary(path: Path) -> Optional[dict]:
+    match = ALERT_FILE_RE.match(path.name)
+    if not match:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    features = data.get("features") or []
+    dates = sorted({str((f.get("properties") or {}).get("detected_date")) for f in features if (f.get("properties") or {}).get("detected_date")})
+    return {
+        "file": path.name,
+        "aoi_name": match.group("aoi"),
+        "features": len(features),
+        "total_ha": round(sum(float((f.get("properties") or {}).get("area_ha") or 0.0) for f in features), 2),
+        "detected_date": dates[-1] if dates else None,
+        "modified_at": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+        "size_bytes": path.stat().st_size,
+    }
+
+
+@app.get("/alerts")
+def list_alerts(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
+    _authorize(x_api_key)
+    summaries = [s for s in (_alert_summary(p) for p in OUT_ROOT.glob("*_deforestation_alerts.geojson")) if s]
+    summaries.sort(key=lambda s: s["modified_at"], reverse=True)
+    return {"alerts": summaries}
+
+
+@app.get("/alerts/{file_name}")
+def get_alerts(file_name: str, x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
+    _authorize(x_api_key)
+    if not ALERT_FILE_RE.match(file_name):
+        raise HTTPException(status_code=404, detail="File tidak ditemukan")
+    path = OUT_ROOT / file_name
+    if not path.is_file() or path.resolve().parent != OUT_ROOT.resolve():
+        raise HTTPException(status_code=404, detail="File tidak ditemukan")
+    return FileResponse(path, media_type="application/geo+json", filename=file_name)

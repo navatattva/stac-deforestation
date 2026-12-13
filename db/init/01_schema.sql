@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS deforestation_alerts (
     ndvi_delta DOUBLE PRECISION,
     severity TEXT,
     area_ha DOUBLE PRECISION,
+    nbr_delta DOUBLE PRECISION,
+    ndmi_delta DOUBLE PRECISION,
+    baseline_ndvi DOUBLE PRECISION,
+    latest_ndvi DOUBLE PRECISION,
     geom geometry(Polygon, 4326) NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
