@@ -903,6 +903,12 @@
       listEl.innerHTML = `<div class="status-msg">Memuat STAC items...</div>`;
       try {
         const res = await fetch(`${STAC_BASE}/collections/${COLLECTION_ID}/items?limit=100`);
+        if (res.status === 404) {
+          document.getElementById("kpi-scenes").textContent = "0";
+          document.getElementById("timeline").classList.remove("visible");
+          listEl.innerHTML = `<div class="status-msg">Belum ada data di <b>${COLLECTION_ID}</b>. Buka tab <b>Generate T0/T1</b> untuk mulai!</div>`;
+          return;
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         stacItems = (data.features || []).sort((a, b) =>
