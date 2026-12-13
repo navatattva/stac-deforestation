@@ -1,0 +1,1225 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Deforest WebGIS — MapLibre + TiTiler-PgSTAC + Martin</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <style>
+    :root {
+      --bg: rgba(15, 23, 42, 0.90);
+      --bg-card: rgba(30, 41, 59, 0.85);
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --orange: #f97316;
+      --yellow: #facc15;
+      --cyan: #06b6d4;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body, #map {
+      width: 100%;
+      height: 100%;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+    }
+
+    .panel {
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      width: 336px;
+      max-height: calc(100vh - 28px);
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      color: var(--text);
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+      z-index: 10;
+      overflow: hidden;
+    }
+
+    .panel-header {
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .panel-header h1 {
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+
+    .badge {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.16);
+      color: #86efac;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+    }
+
+    .panel-body {
+      padding: 12px 16px 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.55);
+    }
+
+    .tab-btn {
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      padding: 9px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .tab-btn.active {
+      color: #86efac;
+      border-bottom-color: var(--accent);
+      background: rgba(34, 197, 94, 0.08);
+    }
+
+    .tab-pane { display: none; flex-direction: column; gap: 12px; }
+    .tab-pane.active { display: flex; }
+
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11px; color: var(--muted); font-weight: 500; }
+    .field input, .field select {
+      width: 100%;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    .field input:focus, .field select:focus { outline: none; border-color: var(--accent); }
+
+    .btn-primary {
+      width: 100%;
+      background: linear-gradient(135deg, #16a34a, #22c55e);
+      border-color: #22c55e;
+      color: #052e16;
+      font-weight: 700;
+      padding: 8px 10px;
+      font-size: 12.5px;
+    }
+    .btn-primary:hover { filter: brightness(1.06); }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .job-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 11.5px;
+    }
+    .job-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .job-name { font-weight: 700; color: #f8fafc; }
+    .job-status {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      padding: 1px 6px;
+      border-radius: 999px;
+    }
+    .st-queued, .st-searching, .st-building_t0, .st-building_t1, .st-writing, .st-uploading {
+      background: rgba(6, 182, 212, 0.2); color: #67e8f9; border: 1px solid rgba(6, 182, 212, 0.4);
+    }
+    .st-completed { background: rgba(34, 197, 94, 0.2); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
+    .st-failed { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
+
+    .prog-track { height: 5px; background: rgba(148, 163, 184, 0.2); border-radius: 999px; overflow: hidden; }
+    .prog-fill { height: 100%; background: var(--accent); transition: width 0.3s ease; }
+    .job-dl { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 2px; }
+    .job-dl a {
+      text-align: center;
+      text-decoration: none;
+      background: rgba(34, 197, 94, 0.16);
+      border: 1px solid rgba(34, 197, 94, 0.4);
+      color: #bbf7d0;
+      border-radius: 6px;
+      padding: 4px 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .job-dl a:hover { background: rgba(34, 197, 94, 0.28); }
+
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+
+    .kpi {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 7px 8px;
+      text-align: center;
+    }
+
+    .kpi-val {
+      font-size: 15px;
+      font-weight: 700;
+      line-height: 1.2;
+    }
+
+    .kpi-lbl {
+      font-size: 10px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      color: var(--muted);
+      font-weight: 600;
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+      padding: 4px 0;
+    }
+
+    .layer-label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+    }
+
+    .swatch {
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .btn-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .btn-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      padding: 6px 8px;
+      border-radius: 8px;
+      font-size: 11.5px;
+      font-weight: 500;
+      transition: background 0.15s, border-color 0.15s;
+    }
+
+    button:hover { border-color: rgba(255, 255, 255, 0.35); }
+    button.active {
+      background: rgba(34, 197, 94, 0.22);
+      border-color: var(--accent);
+      color: #bbf7d0;
+    }
+    button.sev-high.active { background: rgba(239, 68, 68, 0.22); border-color: var(--danger); color: #fecaca; }
+    button.sev-medium.active { background: rgba(249, 115, 22, 0.22); border-color: var(--orange); color: #fed7aa; }
+    button.sev-low.active { background: rgba(250, 204, 21, 0.22); border-color: var(--yellow); color: #fef08a; }
+
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+    .scene-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 210px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .scene-card {
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, transform 0.1s;
+    }
+
+    .scene-card:hover { border-color: rgba(148, 163, 184, 0.55); }
+    .scene-card.selected {
+      border-color: var(--accent);
+      background: rgba(34, 197, 94, 0.14);
+    }
+
+    .scene-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 3px;
+    }
+
+    .scene-date { font-size: 13px; font-weight: 700; color: #f8fafc; }
+    .scene-cloud {
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.18);
+      color: #cbd5e1;
+    }
+
+    .scene-id { font-size: 10.5px; color: var(--muted); word-break: break-all; margin-bottom: 3px; }
+    .scene-meta { font-size: 11px; color: #cbd5e1; display: flex; flex-wrap: wrap; gap: 10px; }
+
+    /* Timeline Bar di bawah tengah */
+    .timeline {
+      position: absolute;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(470px, calc(100vw - 420px));
+      min-width: 280px;
+      background: var(--bg);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 14px;
+      color: var(--text);
+      z-index: 10;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      display: none;
+    }
+
+    .timeline.visible { display: block; }
+    .timeline-row { display: flex; align-items: center; gap: 10px; }
+    .timeline-play {
+      width: 34px;
+      height: 30px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      padding: 0;
+      flex-shrink: 0;
+    }
+    .timeline-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+
+    .legend {
+      position: absolute;
+      bottom: 24px;
+      right: 14px;
+      background: var(--bg);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      color: var(--text);
+      font-size: 11px;
+      min-width: 195px;
+      z-index: 10;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4);
+    }
+
+    .legend-bar {
+      height: 9px;
+      border-radius: 4px;
+      margin: 6px 0 4px;
+      background: linear-gradient(90deg, #a50026, #f46d43, #fee08b, #66bd63, #006837);
+    }
+
+    .legend-labels { display: flex; justify-content: space-between; color: var(--muted); }
+
+    .status-msg { font-size: 12px; color: var(--muted); padding: 6px 0; }
+
+    .maplibregl-popup-content {
+      background: #0f172a;
+      color: #f1f5f9;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    }
+    .maplibregl-popup-tip { border-top-color: #0f172a !important; }
+    .popup-row { margin: 2px 0; }
+    .popup-key { color: #94a3b8; }
+
+    @media (max-width: 900px) {
+      .timeline { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <aside class="panel">
+    <div class="panel-header">
+      <h1><span class="dot"></span> Deforest WebGIS</h1>
+      <span class="badge">pgSTAC Live</span>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="map">Peta & Layers</button>
+      <button class="tab-btn" data-tab="gen">Generate T0/T1</button>
+    </div>
+
+    <div class="panel-body">
+      <div id="pane-map" class="tab-pane active">
+      <div class="kpis">
+        <div class="kpi">
+          <div class="kpi-val" id="kpi-scenes" style="color:#86efac;">0</div>
+          <div class="kpi-lbl">Scenes</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-val" id="kpi-alerts" style="color:#fca5a5;">-</div>
+          <div class="kpi-lbl">Alerts (view)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-val" id="kpi-ha" style="color:#fed7aa;">-</div>
+          <div class="kpi-lbl">Ha (view)</div>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Basemap</div>
+        <div class="btn-grid-2">
+          <button id="btn-satellite" class="active">Satellite</button>
+          <button id="btn-osm">OSM</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Mode Visualisasi (6-Band COG)</div>
+        <div class="btn-grid-4">
+          <button class="mode-btn active" data-mode="rgb" title="True-Color (B04, B03, B02)">RGB</button>
+          <button class="mode-btn" data-mode="swir" title="SWIR Clearing (B11, B08, B04)">SWIR</button>
+          <button class="mode-btn" data-mode="ndvi" title="NDVI (B08-B04)/(B08+B04)">NDVI</button>
+          <button class="mode-btn" data-mode="ndmi" title="Kelembapan Kanopi (B08-B11)/(B08+B11)">NDMI</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Layers (Martin + TiTiler)</div>
+        <div class="row">
+          <label class="layer-label">
+            <input type="checkbox" id="toggle-ndvi" checked />
+            <span class="swatch" style="background: linear-gradient(90deg,#f46d43,#66bd63,#006837);"></span>
+            Sentinel-2 Raster (TiTiler-PgSTAC)
+          </label>
+        </div>
+        <div class="row" style="padding-top:0; font-size:11px; color:var(--muted);">
+          <span>Opacity Raster</span>
+          <span id="opacity-val">90%</span>
+        </div>
+        <input type="range" id="ndvi-opacity" min="0" max="100" value="90" style="margin-bottom:4px;" />
+
+        <div class="row">
+          <label class="layer-label">
+            <input type="checkbox" id="toggle-alerts" checked />
+            <span class="swatch" style="border:1.5px solid #fef2f2; background:#ef4444;"></span>
+            Deforestation Alerts (Martin)
+          </label>
+        </div>
+        <div class="row">
+          <label class="layer-label">
+            <input type="checkbox" id="toggle-scenes" checked />
+            <span class="swatch" style="border:2px solid var(--warn); background:rgba(245,158,11,0.12);"></span>
+            Footprint Scene (Martin)
+          </label>
+        </div>
+        <div class="row">
+          <label class="layer-label">
+            <input type="checkbox" id="toggle-aoi" checked />
+            <span class="swatch" style="border:2px dashed var(--cyan); background:rgba(6,182,212,0.12);"></span>
+            AOI Polygons (Martin)
+          </label>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Filter Severity Alert</div>
+        <div class="btn-grid-4">
+          <button class="sev-btn active" data-sev="all">All</button>
+          <button class="sev-btn sev-high" data-sev="high">High</button>
+          <button class="sev-btn sev-medium" data-sev="medium">Med</button>
+          <button class="sev-btn sev-low" data-sev="low">Low</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">
+          <span>STAC Scenes (pgSTAC)</span>
+          <button id="btn-refresh" style="padding:2px 8px; font-size:11px;">Refresh</button>
+        </div>
+        <div id="scene-list" class="scene-list">
+          <div class="status-msg">Memuat STAC items...</div>
+        </div>
+      </div>
+
+      <div class="btn-grid-2">
+        <button id="btn-fit">Zoom Scene</button>
+        <button id="btn-stac-link">STAC JSON</button>
+      </div>
+      <button id="btn-download-geojson" style="width:100%; border-color:rgba(239,68,68,0.45); color:#fecaca;">
+        Download Vektor Alerts (.geojson)
+      </button>
+      </div>
+
+      <div id="pane-gen" class="tab-pane">
+        <div class="field">
+          <label>Nama Job / AOI</label>
+          <input id="gen-name" type="text" value="sample-lukman" placeholder="mis. aoi-kalimantan" />
+        </div>
+
+        <div class="field">
+          <label>Upload AOI (.geojson / .json)</label>
+          <input id="gen-geojson" type="file" accept=".geojson,.json" />
+          <div id="gen-geojson-status" style="font-size:11px; color:var(--muted);">Opsional: upload poligon untuk clip otomatis</div>
+        </div>
+
+        <div class="field">
+          <label style="display:flex; justify-content:space-between; align-items:center;">
+            <span>BBOX (minLon, minLat, maxLon, maxLat)</span>
+            <button id="btn-use-viewport" type="button" style="padding:1px 6px; font-size:10.5px;">Pakai View Peta</button>
+          </label>
+          <input id="gen-bbox" type="text" value="113.85,-2.25,113.95,-2.15" />
+        </div>
+
+        <div class="btn-grid-2">
+          <div class="field">
+            <label>T0 Mulai</label>
+            <input id="gen-t0-start" type="date" value="2021-01-01" />
+          </div>
+          <div class="field">
+            <label>T0 Selesai</label>
+            <input id="gen-t0-end" type="date" value="2022-12-31" />
+          </div>
+        </div>
+
+        <div class="btn-grid-2">
+          <div class="field">
+            <label>T1 Mulai</label>
+            <input id="gen-t1-start" type="date" value="2025-01-01" />
+          </div>
+          <div class="field">
+            <label>T1 Selesai</label>
+            <input id="gen-t1-end" type="date" value="2025-12-31" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Urutan Band (sesuai input model)</label>
+          <input id="gen-bands" type="text" value="B02,B03,B04,B08,B11,B12" />
+        </div>
+
+        <div class="btn-grid-2">
+          <div class="field">
+            <label>Max Cloud (%)</label>
+            <input id="gen-cloud" type="number" value="30" min="1" max="100" />
+          </div>
+          <div class="field">
+            <label>Scene / Periode</label>
+            <input id="gen-scenes" type="number" value="4" min="1" max="10" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Skala Output</label>
+          <select id="gen-scale">
+            <option value="uint16" selected>uint16 (0–10000, S2_SR_HARMONIZED)</option>
+            <option value="float32">float32 (0.0–1.0)</option>
+          </select>
+        </div>
+
+        <label class="layer-label" style="font-size:12px;">
+          <input type="checkbox" id="gen-publish" checked />
+          Publish ke MinIO + pgSTAC (tampil di peta)
+        </label>
+
+        <button id="btn-submit-job" class="btn-primary" type="button">Generate T0 & T1 (Async BG)</button>
+
+        <div>
+          <div class="section-title">
+            <span>Background Jobs</span>
+            <button id="btn-refresh-jobs" type="button" style="padding:2px 7px; font-size:10.5px;">Refresh</button>
+          </div>
+          <div id="jobs-list" style="display:flex; flex-direction:column; gap:6px;">
+            <div class="status-msg">Belum ada background job.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <div id="timeline" class="timeline">
+    <div class="timeline-row">
+      <button id="btn-play" class="timeline-play" title="Putar Timeline">▶</button>
+      <input type="range" id="timeline-slider" min="0" max="0" value="0" />
+    </div>
+    <div class="timeline-label">
+      <span id="tl-date">-</span>
+      <span id="tl-meta">Timeline multi-tahun</span>
+    </div>
+  </div>
+
+  <div class="legend">
+    <div id="legend-title" style="font-weight:600;">True-Color RGB (B04, B03, B02)</div>
+    <div id="legend-bar-wrap">
+      <div id="legend-bar" class="legend-bar"></div>
+      <div id="legend-labels" class="legend-labels">
+        <span>0.0 (Terbuka)</span>
+        <span>0.8+ (Hutan lebat)</span>
+      </div>
+    </div>
+    <div style="font-weight:600; margin-top:8px; margin-bottom:4px;">Alert Severity</div>
+    <div style="display:flex; gap:10px; font-size:11px; color:var(--muted);">
+      <span style="display:flex; align-items:center; gap:4px;"><span class="swatch" style="width:9px;height:9px;background:#ef4444;"></span>High</span>
+      <span style="display:flex; align-items:center; gap:4px;"><span class="swatch" style="width:9px;height:9px;background:#f97316;"></span>Med</span>
+      <span style="display:flex; align-items:center; gap:4px;"><span class="swatch" style="width:9px;height:9px;background:#facc15;"></span>Low</span>
+    </div>
+  </div>
+
+  <script>
+    const COLLECTION_ID = "sentinel-2-ndvi";
+    const STAC_BASE = "/stac";
+    const TITILER_BASE = "/titiler";
+    const MARTIN_BASE = "/martin";
+
+    let selectedItem = null;
+    let stacItems = [];      // Diurutkan kronologis (lama -> baru) untuk timeline
+    let currentIndex = 0;
+    let currentMode = "rgb"; // rgb | swir | ndvi | ndmi
+    let playTimer = null;
+    let hasFittedOnce = false;
+
+    const map = new maplibregl.Map({
+      container: "map",
+      style: {
+        version: 8,
+        sources: {
+          satellite: {
+            type: "raster",
+            tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"],
+            tileSize: 256,
+            attribution: "Esri World Imagery"
+          },
+          osm: {
+            type: "raster",
+            tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+            tileSize: 256,
+            attribution: "© OpenStreetMap"
+          }
+        },
+        layers: [
+          { id: "basemap-satellite", type: "raster", source: "satellite", layout: { visibility: "visible" } },
+          { id: "basemap-osm", type: "raster", source: "osm", layout: { visibility: "none" } }
+        ]
+      },
+      center: [113.90, -2.20],
+      zoom: 11
+    });
+
+    map.addControl(new maplibregl.NavigationControl(), "top-right");
+    map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-left");
+
+    function updateAlertKpis() {
+      if (!map.getLayer("alerts-fill")) return;
+      const features = map.queryRenderedFeatures({ layers: ["alerts-fill"] });
+      const seen = new Set();
+      let totalHa = 0;
+      for (const f of features) {
+        const key = f.properties?.id ?? JSON.stringify(f.properties);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const ha = parseFloat(f.properties?.area_ha);
+        if (!Number.isNaN(ha)) totalHa += ha;
+      }
+      document.getElementById("kpi-alerts").textContent = seen.size;
+      document.getElementById("kpi-ha").textContent = totalHa.toFixed(1);
+    }
+
+    function updateLegendForMode(mode) {
+      const title = document.getElementById("legend-title");
+      const wrap = document.getElementById("legend-bar-wrap");
+      const bar = document.getElementById("legend-bar");
+      const labels = document.getElementById("legend-labels");
+
+      if (mode === "rgb") {
+        title.textContent = "True-Color RGB (B04, B03, B02)";
+        wrap.style.display = "none";
+      } else if (mode === "swir") {
+        title.textContent = "SWIR Clearing (B11, B08, B04)";
+        wrap.style.display = "none";
+      } else if (mode === "ndmi") {
+        title.textContent = "NDMI Kelembapan (B08, B11)";
+        wrap.style.display = "block";
+        bar.style.background = "linear-gradient(90deg, #b2182b, #f7f7f7, #2166ac)";
+        labels.innerHTML = "<span>-0.2 (Kering)</span><span>0.5+ (Lembap)</span>";
+      } else {
+        title.textContent = "NDVI Vegetasi (B08, B04)";
+        wrap.style.display = "block";
+        bar.style.background = "linear-gradient(90deg, #a50026, #f46d43, #fee08b, #66bd63, #006837)";
+        labels.innerHTML = "<span>0.0 (Terbuka)</span><span>0.8+ (Hutan lebat)</span>";
+      }
+    }
+
+    function buildTileUrl(item, mode) {
+      const base = `${window.location.origin}${TITILER_BASE}/collections/${COLLECTION_ID}/items/${encodeURIComponent(item.id)}/tiles/WebMercatorQuad/{z}/{x}/{y}`;
+      const hasMulti = Boolean(item.assets && item.assets.multiband);
+
+      if (!hasMulti) {
+        // Fallback untuk item lama yang hanya punya asset ndvi
+        return `${base}?assets=ndvi&rescale=0%2C0.8&colormap_name=rdylgn&tilesize=512`;
+      }
+      if (mode === "rgb") {
+        return `${base}?assets=multiband&expression=b3%3Bb2%3Bb1&rescale=0%2C2500&tilesize=512`;
+      }
+      if (mode === "swir") {
+        return `${base}?assets=multiband&expression=b5%3Bb4%3Bb3&rescale=0%2C4000&tilesize=512`;
+      }
+      if (mode === "ndmi") {
+        const expr = encodeURIComponent("(b4-b5)/(b4+b5)");
+        return `${base}?assets=multiband&expression=${expr}&rescale=-0.2%2C0.5&colormap_name=rdbu&tilesize=512`;
+      }
+      const expr = encodeURIComponent("(b4-b3)/(b4+b3)");
+      return `${base}?assets=multiband&expression=${expr}&rescale=0%2C0.8&colormap_name=rdylgn&tilesize=512`;
+    }
+
+    function setNdviTileLayer(item) {
+      const tileUrl = buildTileUrl(item, currentMode);
+      updateLegendForMode(item.assets?.multiband ? currentMode : "ndvi");
+      const opacity = parseInt(document.getElementById("ndvi-opacity").value, 10) / 100;
+      const visible = document.getElementById("toggle-ndvi").checked ? "visible" : "none";
+
+      if (map.getLayer("ndvi-raster")) map.removeLayer("ndvi-raster");
+      if (map.getSource("ndvi-raster")) map.removeSource("ndvi-raster");
+
+      map.addSource("ndvi-raster", {
+        type: "raster",
+        tiles: [tileUrl],
+        tileSize: 512
+      });
+
+      const beforeLayer = map.getLayer("scenes-outline") ? "scenes-outline" : undefined;
+      map.addLayer(
+        {
+          id: "ndvi-raster",
+          type: "raster",
+          source: "ndvi-raster",
+          layout: { visibility: visible },
+          paint: { "raster-opacity": opacity }
+        },
+        beforeLayer
+      );
+    }
+
+    function addMartinVectorLayers() {
+      const origin = window.location.origin;
+
+      map.addSource("martin-scenes", {
+        type: "vector",
+        tiles: [`${origin}${MARTIN_BASE}/sentinel_scenes/{z}/{x}/{y}`],
+        minzoom: 0,
+        maxzoom: 22
+      });
+      map.addLayer({
+        id: "scenes-fill",
+        type: "fill",
+        source: "martin-scenes",
+        "source-layer": "sentinel_scenes",
+        paint: { "fill-color": "#f59e0b", "fill-opacity": 0.03 }
+      });
+      map.addLayer({
+        id: "scenes-outline",
+        type: "line",
+        source: "martin-scenes",
+        "source-layer": "sentinel_scenes",
+        paint: { "line-color": "#f59e0b", "line-width": 2 }
+      });
+
+      map.addSource("martin-aoi", {
+        type: "vector",
+        tiles: [`${origin}${MARTIN_BASE}/aoi_polygons/{z}/{x}/{y}`],
+        minzoom: 0,
+        maxzoom: 22
+      });
+      map.addLayer({
+        id: "aoi-fill",
+        type: "fill",
+        source: "martin-aoi",
+        "source-layer": "aoi_polygons",
+        paint: { "fill-color": "#06b6d4", "fill-opacity": 0.06 }
+      });
+      map.addLayer({
+        id: "aoi-outline",
+        type: "line",
+        source: "martin-aoi",
+        "source-layer": "aoi_polygons",
+        paint: { "line-color": "#06b6d4", "line-width": 2, "line-dasharray": [3, 2] }
+      });
+
+      map.addSource("martin-alerts", {
+        type: "vector",
+        tiles: [`${origin}${MARTIN_BASE}/deforestation_alerts/{z}/{x}/{y}`],
+        minzoom: 0,
+        maxzoom: 22
+      });
+      map.addLayer({
+        id: "alerts-fill",
+        type: "fill",
+        source: "martin-alerts",
+        "source-layer": "deforestation_alerts",
+        paint: {
+          "fill-color": [
+            "match",
+            ["get", "severity"],
+            "high", "#ef4444",
+            "medium", "#f97316",
+            "low", "#facc15",
+            "#ef4444"
+          ],
+          "fill-opacity": 0.7
+        }
+      });
+      map.addLayer({
+        id: "alerts-outline",
+        type: "line",
+        source: "martin-alerts",
+        "source-layer": "deforestation_alerts",
+        paint: { "line-color": "#fef2f2", "line-width": 1.1 }
+      });
+
+      const bindPopup = (layerId, title) => {
+        map.on("click", layerId, (e) => {
+          const props = e.features?.[0]?.properties || {};
+          const rows = Object.entries(props)
+            .slice(0, 10)
+            .map(([k, v]) => `<div class="popup-row"><span class="popup-key">${k}:</span> ${v}</div>`)
+            .join("");
+          new maplibregl.Popup()
+            .setLngLat(e.lngLat)
+            .setHTML(`<div style="font-weight:700; margin-bottom:4px;">${title}</div>${rows || "Tidak ada atribut"}`)
+            .addTo(map);
+        });
+        map.on("mouseenter", layerId, () => { map.getCanvas().style.cursor = "pointer"; });
+        map.on("mouseleave", layerId, () => { map.getCanvas().style.cursor = ""; });
+      };
+
+      bindPopup("alerts-fill", "Deforestation Alert (PostGIS)");
+      bindPopup("aoi-fill", "AOI Polygon (PostGIS)");
+      bindPopup("scenes-fill", "Sentinel Scene (PostGIS)");
+    }
+
+    function fitToItem(item) {
+      if (!item?.bbox || item.bbox.length !== 4) return;
+      const [minx, miny, maxx, maxy] = item.bbox;
+      map.fitBounds([[minx, miny], [maxx, maxy]], { padding: { top: 60, bottom: 100, left: 370, right: 60 }, maxZoom: 14 });
+    }
+
+    function selectByIndex(idx, shouldZoom = false) {
+      if (!stacItems.length) return;
+      currentIndex = Math.max(0, Math.min(stacItems.length - 1, idx));
+      const item = stacItems[currentIndex];
+      selectedItem = item;
+
+      document.querySelectorAll(".scene-card").forEach((el) => {
+        el.classList.toggle("selected", el.dataset.id === item.id);
+      });
+
+      const p = item.properties || {};
+      const dt = (p.datetime || "").slice(0, 10);
+      const cloud = p["eo:cloud_cover"] != null ? `${Number(p["eo:cloud_cover"]).toFixed(1)}%` : "-";
+      const ndvi = p["ndvi:mean"] != null ? Number(p["ndvi:mean"]).toFixed(3) : "-";
+
+      document.getElementById("timeline-slider").value = currentIndex;
+      document.getElementById("tl-date").textContent = `${dt} (${currentIndex + 1}/${stacItems.length})`;
+      document.getElementById("tl-meta").textContent = `Awan ${cloud} • NDVI ${ndvi}`;
+
+      setNdviTileLayer(item);
+      if (shouldZoom) fitToItem(item);
+    }
+
+    function stopPlayback() {
+      if (playTimer) {
+        clearInterval(playTimer);
+        playTimer = null;
+      }
+      document.getElementById("btn-play").textContent = "▶";
+    }
+
+    async function loadStacScenes() {
+      const listEl = document.getElementById("scene-list");
+      listEl.innerHTML = `<div class="status-msg">Memuat STAC items...</div>`;
+      try {
+        const res = await fetch(`${STAC_BASE}/collections/${COLLECTION_ID}/items?limit=100`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        stacItems = (data.features || []).sort((a, b) =>
+          (a.properties?.datetime || "").localeCompare(b.properties?.datetime || "")
+        );
+
+        document.getElementById("kpi-scenes").textContent = stacItems.length;
+
+        if (!stacItems.length) {
+          listEl.innerHTML = `<div class="status-msg">Belum ada scene di <b>${COLLECTION_ID}</b>. Jalankan <code>.\\run.ps1 worker</code>.</div>`;
+          document.getElementById("timeline").classList.remove("visible");
+          return;
+        }
+
+        const slider = document.getElementById("timeline-slider");
+        slider.max = Math.max(0, stacItems.length - 1);
+        document.getElementById("timeline").classList.toggle("visible", stacItems.length > 1);
+
+        listEl.innerHTML = "";
+        // Tampilkan di sidebar terbaru dulu
+        [...stacItems].reverse().forEach((item) => {
+          const idx = stacItems.indexOf(item);
+          const p = item.properties || {};
+          const dt = (p.datetime || "").slice(0, 10);
+          const cloud = p["eo:cloud_cover"] != null ? `${Number(p["eo:cloud_cover"]).toFixed(1)}%` : "-";
+          const ndvi = p["ndvi:mean"] != null ? Number(p["ndvi:mean"]).toFixed(3) : "-";
+          const validPct = p["ndvi:valid_ratio_pct"] != null ? `${p["ndvi:valid_ratio_pct"]}% valid` : "";
+          const sizeKb = p["cog:size_bytes"] != null ? `${(p["cog:size_bytes"] / 1024).toFixed(0)} KB` : "-";
+
+          const card = document.createElement("div");
+          card.className = "scene-card";
+          card.dataset.id = item.id;
+          card.innerHTML = `
+            <div class="scene-top">
+              <span class="scene-date">${dt}</span>
+              <span class="scene-cloud">Awan ${cloud}</span>
+            </div>
+            <div class="scene-id">${item.id}</div>
+            <div class="scene-meta">
+              <span>NDVI ${ndvi}</span>
+              ${validPct ? `<span>${validPct}</span>` : ""}
+              <span>${sizeKb}</span>
+            </div>
+          `;
+          card.addEventListener("click", () => {
+            stopPlayback();
+            selectByIndex(idx, true);
+          });
+          listEl.appendChild(card);
+        });
+
+        selectByIndex(stacItems.length - 1, !hasFittedOnce);
+        hasFittedOnce = true;
+      } catch (err) {
+        listEl.innerHTML = `<div class="status-msg" style="color:#fca5a5;">Gagal memuat STAC API: ${err.message}</div>`;
+      }
+    }
+
+    map.on("load", () => {
+      addMartinVectorLayers();
+      loadStacScenes();
+    });
+    map.on("idle", updateAlertKpis);
+
+    // Timeline controls
+    document.getElementById("timeline-slider").addEventListener("input", (e) => {
+      stopPlayback();
+      selectByIndex(parseInt(e.target.value, 10), false);
+    });
+    document.getElementById("btn-play").addEventListener("click", () => {
+      if (playTimer) {
+        stopPlayback();
+        return;
+      }
+      document.getElementById("btn-play").textContent = "❚❚";
+      playTimer = setInterval(() => {
+        const next = (currentIndex + 1) % stacItems.length;
+        selectByIndex(next, false);
+      }, 1800);
+    });
+
+    // Mode switcher (RGB / SWIR / NDVI / NDMI)
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".mode-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentMode = btn.dataset.mode;
+        if (selectedItem) setNdviTileLayer(selectedItem);
+      });
+    });
+
+    // Severity filter
+    document.querySelectorAll(".sev-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".sev-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const sev = btn.dataset.sev;
+        const filter = sev === "all" ? null : ["==", ["get", "severity"], sev];
+        if (map.getLayer("alerts-fill")) map.setFilter("alerts-fill", filter);
+        if (map.getLayer("alerts-outline")) map.setFilter("alerts-outline", filter);
+        setTimeout(updateAlertKpis, 120);
+      });
+    });
+
+    // Basemap switcher
+    document.getElementById("btn-satellite").addEventListener("click", (e) => {
+      map.setLayoutProperty("basemap-satellite", "visibility", "visible");
+      map.setLayoutProperty("basemap-osm", "visibility", "none");
+      e.target.classList.add("active");
+      document.getElementById("btn-osm").classList.remove("active");
+    });
+    document.getElementById("btn-osm").addEventListener("click", (e) => {
+      map.setLayoutProperty("basemap-satellite", "visibility", "none");
+      map.setLayoutProperty("basemap-osm", "visibility", "visible");
+      e.target.classList.add("active");
+      document.getElementById("btn-satellite").classList.remove("active");
+    });
+
+    // Layer toggles
+    const toggleLayers = (id, layers) => {
+      document.getElementById(id).addEventListener("change", (e) => {
+        const vis = e.target.checked ? "visible" : "none";
+        layers.forEach((lyr) => { if (map.getLayer(lyr)) map.setLayoutProperty(lyr, "visibility", vis); });
+      });
+    };
+    toggleLayers("toggle-ndvi", ["ndvi-raster"]);
+    toggleLayers("toggle-scenes", ["scenes-fill", "scenes-outline"]);
+    toggleLayers("toggle-aoi", ["aoi-fill", "aoi-outline"]);
+    toggleLayers("toggle-alerts", ["alerts-fill", "alerts-outline"]);
+
+    // NDVI Opacity
+    document.getElementById("ndvi-opacity").addEventListener("input", (e) => {
+      const val = parseInt(e.target.value, 10);
+      document.getElementById("opacity-val").textContent = `${val}%`;
+      if (map.getLayer("ndvi-raster")) map.setPaintProperty("ndvi-raster", "raster-opacity", val / 100);
+    });
+
+    document.getElementById("btn-refresh").addEventListener("click", loadStacScenes);
+    document.getElementById("btn-fit").addEventListener("click", () => { if (selectedItem) fitToItem(selectedItem); });
+    document.getElementById("btn-stac-link").addEventListener("click", () => {
+      const url = selectedItem
+        ? `${STAC_BASE}/collections/${COLLECTION_ID}/items/${encodeURIComponent(selectedItem.id)}`
+        : `${STAC_BASE}/collections/${COLLECTION_ID}/items`;
+      window.open(url, "_blank");
+    });
+    document.getElementById("btn-download-geojson").addEventListener("click", () => {
+      window.open("/exports/kalimantan-sample_deforestation_alerts.geojson", "_blank");
+    });
+
+    // === TAB SWITCHING & ASYNC COMPOSITE GENERATOR ===
+    const API_BASE = "/api";
+    let uploadedGeojson = null;
+    let jobsPollTimer = null;
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById(`pane-${btn.dataset.tab}`).classList.add("active");
+        if (btn.dataset.tab === "gen") loadJobs();
+      });
+    });
+
+    function computeGeojsonBbox(gj) {
+      let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+      const walk = (coords) => {
+        if (typeof coords[0] === "number") {
+          if (coords[0] < minx) minx = coords[0];
+          if (coords[0] > maxx) maxx = coords[0];
+          if (coords[1] < miny) miny = coords[1];
+          if (coords[1] > maxy) maxy = coords[1];
+        } else {
+          coords.forEach(walk);
+        }
+      };
+      if (gj.type === "FeatureCollection") gj.features.forEach((f) => walk(f.geometry.coordinates));
+      else if (gj.type === "Feature") walk(gj.geometry.coordinates);
+      else walk(gj.coordinates);
+      return [minx, miny, maxx, maxy];
+    }
+
+    function previewUploadedAoi(gj, bbox) {
+      if (map.getLayer("upload-aoi-line")) map.removeLayer("upload-aoi-line");
+      if (map.getSource("upload-aoi")) map.removeSource("upload-aoi");
+      map.addSource("upload-aoi", { type: "geojson", data: gj });
+      map.addLayer({
+        id: "upload-aoi-line",
+        type: "line",
+        source: "upload-aoi",
+        paint: { "line-color": "#e879f9", "line-width": 2.5 }
+      });
+      map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: { top: 60, bottom: 80, left: 370, right: 60 }, maxZoom: 14 });
+    }
+
+    document.getElementById("gen-geojson").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      const statusEl = document.getElementById("gen-geojson-status");
+      if (!file) { uploadedGeojson = null; return; }
+      try {
+        const text = await file.text();
+        uploadedGeojson = JSON.parse(text);
+        const bbox = computeGeojsonBbox(uploadedGeojson);
+        document.getElementById("gen-bbox").value = bbox.map((v) => v.toFixed(5)).join(",");
+        document.getElementById("gen-name").value = file.name.replace(/\.(geo)?json$/i, "");
+        statusEl.textContent = `Loaded: ${file.name} (clip poligon aktif)`;
+        statusEl.style.color = "#86efac";
+        previewUploadedAoi(uploadedGeojson, bbox);
+      } catch (err) {
+        uploadedGeojson = null;
+        statusEl.textContent = `GeoJSON tidak valid: ${err.message}`;
+        statusEl.style.color = "#fca5a5";
+      }
+    });
+
+    document.getElementById("btn-use-viewport").addEventListener("click", () => {
+      const b = map.getBounds();
+      uploadedGeojson = null;
+      document.getElementById("gen-geojson").value = "";
+      document.getElementById("gen-geojson-status").textContent = "Menggunakan bounding box layar peta saat ini";
+      document.getElementById("gen-bbox").value = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map((v) => v.toFixed(5)).join(",");
+    });
+
+    function renderJobs(jobs) {
+      const container = document.getElementById("jobs-list");
+      if (!jobs.length) {
+        container.innerHTML = `<div class="status-msg">Belum ada background job.</div>`;
+        return;
+      }
+      let hasRunning = false;
+      container.innerHTML = "";
+      jobs.forEach((j) => {
+        const running = !["completed", "failed"].includes(j.status);
+        if (running) hasRunning = true;
+
+        const card = document.createElement("div");
+        card.className = "job-card";
+        const dlHtml = j.outputs ? `
+          <div class="job-dl">
+            <a href="${j.outputs.t0_url}" target="_blank" download>Download T0 (${j.outputs.t0_size_mb} MB)</a>
+            <a href="${j.outputs.t1_url}" target="_blank" download>Download T1 (${j.outputs.t1_size_mb} MB)</a>
+          </div>
+          <div style="font-size:10.5px; color:var(--muted);">Valid: T0 ${j.outputs.t0_valid_pct}% • T1 ${j.outputs.t1_valid_pct}%</div>
+        ` : "";
+
+        card.innerHTML = `
+          <div class="job-top">
+            <span class="job-name">${j.job_name}</span>
+            <span class="job-status st-${j.status}">${j.status}</span>
+          </div>
+          <div style="font-size:10.5px; color:var(--muted);">${j.step_message || ""}</div>
+          <div class="prog-track"><div class="prog-fill" style="width:${j.progress_pct || 0}%;"></div></div>
+          ${dlHtml}
+        `;
+        container.appendChild(card);
+      });
+
+      if (hasRunning && !jobsPollTimer) {
+        jobsPollTimer = setInterval(loadJobs, 2500);
+      } else if (!hasRunning && jobsPollTimer) {
+        clearInterval(jobsPollTimer);
+        jobsPollTimer = null;
+        loadStacScenes();
+      }
+    }
+
+    async function loadJobs() {
+      try {
+        const res = await fetch(`${API_BASE}/jobs`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        renderJobs(data.jobs || []);
+      } catch (err) {
+        document.getElementById("jobs-list").innerHTML = `<div class="status-msg" style="color:#fca5a5;">API offline: ${err.message}</div>`;
+      }
+    }
+
+    document.getElementById("btn-refresh-jobs").addEventListener("click", loadJobs);
+
+    document.getElementById("btn-submit-job").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-submit-job");
+      const bboxParts = document.getElementById("gen-bbox").value.replace(/,/g, " ").trim().split(/\s+/).map(Number);
+      const bands = document.getElementById("gen-bands").value.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+
+      const payload = {
+        job_name: document.getElementById("gen-name").value.trim() || "aoi-sample",
+        bbox: bboxParts.length === 4 && bboxParts.every((n) => !Number.isNaN(n)) ? bboxParts : null,
+        geojson: uploadedGeojson,
+        t0_start: document.getElementById("gen-t0-start").value,
+        t0_end: document.getElementById("gen-t0-end").value,
+        t1_start: document.getElementById("gen-t1-start").value,
+        t1_end: document.getElementById("gen-t1-end").value,
+        bands,
+        max_cloud: Number(document.getElementById("gen-cloud").value) || 30,
+        scenes_per_period: Number(document.getElementById("gen-scenes").value) || 4,
+        scale_mode: document.getElementById("gen-scale").value,
+        publish_stac: document.getElementById("gen-publish").checked
+      };
+
+      btn.disabled = true;
+      btn.textContent = "Mengirim ke Background Worker...";
+      try {
+        const res = await fetch(`${API_BASE}/jobs/composite`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        await loadJobs();
+      } catch (err) {
+        alert(`Gagal submit job: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Generate T0 & T1 (Async BG)";
+      }
+    });
+  </script>
+</body>
+</html>

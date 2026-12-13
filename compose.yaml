@@ -1,0 +1,200 @@
+services:
+  postgis:
+    image: ghcr.io/stac-utils/pgstac:v0.8.5
+    container_name: deforest-postgis
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-deforest}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres123}
+      POSTGRES_HOST_AUTH_METHOD: md5
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgstac_data:/var/lib/postgresql/data
+      - ./db/init/01_schema.sql:/docker-entrypoint-initdb.d/99_deforest_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-deforest}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: deforest-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest
+    container_name: deforest-minio-init
+    depends_on:
+      - minio
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER:-minioadmin}:${MINIO_ROOT_PASSWORD:-minioadmin123}@minio:9000
+    command: ["mb", "--ignore-existing", "local/${MINIO_BUCKET:-deforest-cogs}"]
+    restart: "no"
+
+  stac-api:
+    image: ghcr.io/stac-utils/stac-fastapi-pgstac:latest
+    container_name: deforest-stac-api
+    restart: unless-stopped
+    depends_on:
+      postgis:
+        condition: service_healthy
+    command: ["uvicorn", "stac_fastapi.pgstac.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      ENVIRONMENT: production
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASS: ${POSTGRES_PASSWORD:-postgres123}
+      POSTGRES_DBNAME: ${POSTGRES_DB:-deforest}
+      POSTGRES_DB: ${POSTGRES_DB:-deforest}
+      POSTGRES_HOST_READER: postgis
+      POSTGRES_HOST_WRITER: postgis
+      POSTGRES_HOST: postgis
+      POSTGRES_PORT: "5432"
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres123}
+      PGDATABASE: ${POSTGRES_DB:-deforest}
+      PGHOST: postgis
+      PGPORT: "5432"
+      ENABLE_TRANSACTIONS_EXTENSIONS: "true"
+      USE_API_HYDRATE: "true"
+    ports:
+      - "${STAC_API_PORT:-8080}:8080"
+
+  titiler-pgstac:
+    image: ghcr.io/stac-utils/titiler-pgstac:latest
+    container_name: deforest-titiler
+    restart: unless-stopped
+    depends_on:
+      postgis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    command: ["uvicorn", "titiler.pgstac.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres123}
+      POSTGRES_PASS: ${POSTGRES_PASSWORD:-postgres123}
+      POSTGRES_DBNAME: ${POSTGRES_DB:-deforest}
+      POSTGRES_DB: ${POSTGRES_DB:-deforest}
+      POSTGRES_HOST: postgis
+      POSTGRES_PORT: "5432"
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres123}
+      PGDATABASE: ${POSTGRES_DB:-deforest}
+      PGHOST: postgis
+      PGPORT: "5432"
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      AWS_REGION: us-east-1
+      AWS_S3_ENDPOINT: minio:9000
+      AWS_HTTPS: "NO"
+      AWS_VIRTUAL_HOSTING: "FALSE"
+      CPL_VSIL_CURL_ALLOWED_EXTENSIONS: .tif,.tiff
+      GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
+      GDAL_HTTP_MERGE_CONSECUTIVE_RANGES: "YES"
+      TITILER_PGSTAC_API_CORS_ORIGINS: "*"
+    ports:
+      - "${TITILER_PORT:-8000}:8000"
+
+  martin:
+    image: ghcr.io/maplibre/martin:v0.15.0
+    container_name: deforest-martin
+    restart: unless-stopped
+    depends_on:
+      postgis:
+        condition: service_healthy
+    command:
+      - --listen-addresses
+      - 0.0.0.0:3000
+      - postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres123}@postgis:5432/${POSTGRES_DB:-deforest}
+    ports:
+      - "${MARTIN_PORT:-3000}:3000"
+
+  api:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    image: deforest-worker:local
+    container_name: deforest-api
+    restart: unless-stopped
+    depends_on:
+      - postgis
+      - minio
+      - stac-api
+    command: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres123}@postgis:5432/${POSTGRES_DB:-deforest}
+      LOCAL_STAC_API_URL: http://stac-api:8080
+      LOCAL_STAC_COLLECTION: ${LOCAL_STAC_COLLECTION:-sentinel-2-ndvi}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      MINIO_BUCKET: ${MINIO_BUCKET:-deforest-cogs}
+      STAC_API_URL: ${STAC_API_URL:-https://earth-search.aws.element84.com/v1}
+      API_MAX_WORKERS: ${API_MAX_WORKERS:-1}
+    ports:
+      - "${API_PORT:-8090}:8090"
+    volumes:
+      - ./worker:/app
+      - ./output:/data/output
+
+  web:
+    image: docker.io/nginxinc/nginx-unprivileged:stable-alpine
+    container_name: deforest-web
+    restart: unless-stopped
+    depends_on:
+      - stac-api
+      - titiler-pgstac
+      - martin
+    ports:
+      - "${WEB_PORT:-8088}:8080"
+    volumes:
+      - ./web/index.html:/usr/share/nginx/html/index.html:ro
+      - ./web/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./output:/usr/share/nginx/html/exports:ro
+
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    image: deforest-worker:local
+    profiles: ["worker"]
+    depends_on:
+      postgis:
+        condition: service_healthy
+      stac-api:
+        condition: service_started
+      minio:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres123}@postgis:5432/${POSTGRES_DB:-deforest}
+      LOCAL_STAC_API_URL: http://stac-api:8080
+      LOCAL_STAC_COLLECTION: ${LOCAL_STAC_COLLECTION:-sentinel-2-ndvi}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      MINIO_BUCKET: ${MINIO_BUCKET:-deforest-cogs}
+      STAC_API_URL: ${STAC_API_URL:-https://earth-search.aws.element84.com/v1}
+      API_MAX_WORKERS: ${API_MAX_WORKERS:-1}
+      DEFAULT_BBOX: ${DEFAULT_BBOX:-101.40,0.40,101.55,0.55}
+      DEFAULT_START_DATE: ${DEFAULT_START_DATE:-2025-01-01}
+      DEFAULT_END_DATE: ${DEFAULT_END_DATE:-2025-06-30}
+      DEFAULT_MAX_CLOUD: ${DEFAULT_MAX_CLOUD:-30}
+    volumes:
+      - ./worker:/app
+      - ./output:/data/output
+
+volumes:
+  pgstac_data:
+  minio_data:

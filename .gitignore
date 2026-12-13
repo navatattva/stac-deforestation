@@ -1,0 +1,19 @@
+# Secrets / local environment
+.env
+
+# Generated raster/vector outputs & async job artifacts
+output/
+*.tif
+*.tiff
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
